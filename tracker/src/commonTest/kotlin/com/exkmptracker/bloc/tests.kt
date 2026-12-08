@@ -36,15 +36,17 @@ class TrackerBlocTests {
         var accepted: ((List<TrackPoint>) -> List<String>) = { points -> points.map { it.id } }
         var beforeResponse: (suspend () -> Unit)? = null
         var calls = 0
+        val batches = mutableListOf<List<TrackPoint>>()
         override suspend fun serverTime(session: TrackingSession) = ServerTime(1000)
         override suspend fun ingest(session: TrackingSession, points: List<TrackPoint>): List<String> {
             calls++
+            batches.add(points.toList())
             beforeResponse?.invoke()
             return accepted(points)
         }
     }
 
-    private class Fixture(scope: CoroutineScope) {
+    private class Fixture(scope: CoroutineScope, config: TrackerConfig = TrackerConfig()) {
         val clock = Clock()
         val queue = Queue()
         val transport = Transport()
@@ -53,7 +55,8 @@ class TrackerBlocTests {
         val bloc = TrackerBloc(scope, clock, queue, transport,
             object : PointIdGenerator { override fun newId() = (++nextId).toString(16).padStart(32, '0') },
             object : TrackerLogger { override fun error(message: String, cause: Throwable?) { logged.add(message) } },
-            object : SensorController { override fun setStationary(stationary: Boolean) {} })
+            object : SensorController { override fun setStationary(stationary: Boolean) {} },
+            config = config)
         fun fix(time: Double = clock.now, source: LocationSource = LocationSource.gps) {
             bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0,
                 (time * 1000).toLong(), time, source, 0.0, 0.0)))
@@ -93,12 +96,15 @@ class TrackerBlocTests {
         f.fix()
         runCurrent()
         assertEquals(0, f.queue.size(session.identity))
+        assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
+        assertEquals(0.0, f.bloc.state.value.statistics.stationaryTrackMeters)
         assertNotNull(f.bloc.state.value.error)
         f.queue.failAppend = false
         f.clock.now = 2.0
         f.fix()
         runCurrent()
         assertEquals(1, f.queue.size(session.identity))
+        assertEquals(0.0, f.queue.peek(session.identity, 1).single().trackIncrementMeters)
     }
 
     @Test fun acknowledgesOnlyAcceptedFifoPrefix() = runTest {
@@ -115,6 +121,15 @@ class TrackerBlocTests {
             LocationSource.gps, 8.0, 0.0)))
         runCurrent()
         val original = f.queue.peek(session.identity, 100)
+        assertEquals(3, original.size)
+        assertEquals(0.0, original.first().trackIncrementMeters)
+        original.zipWithNext { previous, point ->
+            val distance = com.exkmptracker.filter.distanceMeters(previous.smoothedLatitude, previous.smoothedLongitude,
+                point.smoothedLatitude, point.smoothedLongitude)
+            assertEquals(distance, assertNotNull(point.trackIncrementMeters), 1e-9)
+            assertEquals(0.0, point.phantomIncrementMeters)
+        }
+        assertEquals(original.sumOf { assertNotNull(it.trackIncrementMeters) }, f.bloc.state.value.statistics.trackMeters, 1e-9)
         f.transport.accepted = { listOf(it[0].id, it[2].id) }
         f.bloc.dispatch(TrackerEvent.Tick)
         runCurrent()
@@ -216,6 +231,163 @@ class TrackerBlocTests {
         }
         runCurrent()
         assertEquals(Activity.UNKNOWN, f.bloc.state.value.activity)
+    }
+
+    @Test fun stationaryPointsAreRecordedAndUploadedEveryThirtySeconds() = runTest {
+        assertStationaryCadence(TrackerConfig(), 30)
+    }
+
+    @Test fun stationaryPointsAreRecordedAndUploadedEveryFiveSeconds() = runTest {
+        assertStationaryCadence(TrackerConfig(stationaryIntervalSeconds = 5.0), 5)
+    }
+
+    private suspend fun TestScope.assertStationaryCadence(config: TrackerConfig, interval: Int) {
+        val f = Fixture(backgroundScope, config)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.fix()
+        runCurrent()
+        assertEquals(LocationSource.stationary, f.bloc.state.value.estimate?.source)
+
+        for (second in 1..1 + interval * 3) {
+            f.clock.now = second.toDouble()
+            f.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+
+        val points = f.transport.batches.flatten().filter { it.source == LocationSource.stationary }
+        assertEquals((0..3).map { (1L + it * interval) * 1_000L }, points.map { it.deviceTimeMs })
+        assertTrue(points.all { it.rawLatitude == 50.0 && it.rawLongitude == 30.0 && it.rawAccuracyMeters == 5.0 })
+        assertTrue(points.all { it.observedAtMs == 1_000L })
+        assertEquals(4, f.transport.batches.size)
+        assertTrue(f.transport.batches.all { it.size == 1 })
+        assertEquals(0, f.queue.size(session.identity))
+    }
+
+    @Test fun stationaryHeartbeatUsesImprovedFilteredPosition() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 20.0, 1000, 1.0,
+            LocationSource.gps, 0.0, 0.0)))
+        runCurrent()
+        val initial = assertNotNull(f.bloc.state.value.estimate)
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+
+        f.clock.now = 2.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00001, 30.0, 4.0, 2000, 2.0,
+            LocationSource.gps, 0.0, 0.0)))
+        runCurrent()
+        val improved = assertNotNull(f.bloc.state.value.estimate)
+        assertEquals(initial.latitude, improved.latitude, 1e-9)
+
+        f.clock.now = 31.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        val heartbeat = f.transport.batches.flatten().last()
+        assertEquals(LocationSource.stationary, heartbeat.source)
+        assertNotEquals(improved.latitude, heartbeat.smoothedLatitude)
+        assertEquals(50.00001, heartbeat.rawLatitude)
+        assertEquals(30.0, heartbeat.rawLongitude)
+        assertEquals(4.0, heartbeat.rawAccuracyMeters)
+        assertEquals(2000L, heartbeat.observedAtMs)
+        assertEquals(31_000L, heartbeat.deviceTimeMs)
+        assertEquals(0, f.queue.size(session.identity))
+    }
+
+    @Test fun stationaryUploadedCoordinatesMoveAtMostOneMeterPerFiveSeconds() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(stationaryIntervalSeconds = 5.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 20.0, 1_000L, 1.0,
+            LocationSource.gps, 0.0, 0.0)))
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        f.clock.now = 2.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00009, 30.0, 4.0, 2_000L, 2.0,
+            LocationSource.gps, 0.0, 0.0)))
+        runCurrent()
+        for (second in listOf(6.0, 11.0, 16.0)) {
+            f.clock.now = second
+            f.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+        val points = f.transport.batches.flatten().filter { it.source == LocationSource.stationary }
+        assertEquals(4, points.size)
+        val distances = points.zipWithNext { a, b ->
+            com.exkmptracker.filter.distanceMeters(a.smoothedLatitude, a.smoothedLongitude,
+                b.smoothedLatitude, b.smoothedLongitude)
+        }
+        assertTrue(distances.any { it > 0.1 })
+        assertTrue(distances.all { it <= 1.000001 })
+        points.drop(1).zip(distances).forEach { (point, distance) ->
+            assertEquals(distance, assertNotNull(point.trackIncrementMeters), 1e-9)
+            assertEquals(distance, assertNotNull(point.phantomIncrementMeters), 1e-9)
+        }
+        assertTrue(points.drop(1).all { it.rawLatitude == 50.00009 && it.observedAtMs == 2_000L })
+    }
+
+    @Test fun stationaryRecordingUsesLatestAcceptedRawFixAndPreservesObservationTime() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(stationaryIntervalSeconds = 5.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+
+        f.clock.now = 5.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00001, 30.0, 4.0, 4_500L, 5.0,
+            LocationSource.gps, 0.0, 0.0)))
+        runCurrent()
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00002, 30.0, 150.0, 5_000L, 5.0,
+            LocationSource.gps, 0.0, 0.0)))
+        runCurrent()
+        f.clock.now = 6.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        f.clock.now = 11.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+
+        val points = f.transport.batches.flatten()
+        assertEquals(3, points.size)
+        for (point in points.drop(1)) {
+            assertEquals(50.00001, point.rawLatitude)
+            assertEquals(30.0, point.rawLongitude)
+            assertEquals(4.0, point.rawAccuracyMeters)
+            assertEquals(4_500L, point.observedAtMs)
+            assertTrue(point.deviceTimeMs > point.observedAtMs)
+        }
+    }
+
+    @Test fun stationaryPositionEventRecordsItsRawFixWhenIntervalIsDue() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(stationaryIntervalSeconds = 5.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        f.clock.now = 6.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00001, 30.0, 4.0, 5_500L, 6.0,
+            LocationSource.gps, 0.0, 0.0)))
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        val point = f.transport.batches.flatten().last()
+        assertEquals(LocationSource.stationary, point.source)
+        assertEquals(50.00001, point.rawLatitude)
+        assertEquals(4.0, point.rawAccuracyMeters)
+        assertEquals(5_500L, point.observedAtMs)
     }
 
     @Test fun parkedColdStartDoesNotRequireMovingCourseToDetectQuietImu() = runTest {
@@ -334,8 +506,9 @@ class TrackerBlocTests {
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00003, 30.0, 5.0, 18_000, 18.0,
             LocationSource.gps, 1.6, 40.0)))
         runCurrent()
-        assertEquals(parkedEstimate.latitude, assertNotNull(f.bloc.state.value.estimate).latitude, 1e-9)
-        assertEquals(parkedEstimate.longitude, assertNotNull(f.bloc.state.value.estimate).longitude, 1e-9)
+        val refined = assertNotNull(f.bloc.state.value.estimate)
+        assertTrue(com.exkmptracker.filter.distanceMeters(parkedEstimate.latitude, parkedEstimate.longitude,
+            refined.latitude, refined.longitude) <= 0.200001)
         val before = f.queue.size(session.identity)
         f.clock.now = 20.0
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 20_000, 20.0,

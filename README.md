@@ -23,6 +23,13 @@ MoQ offload (phase 3) is not implemented and cannot be enabled.
   attitude-aware motion input; optional activity/step sensors.
 - Four-state EKF with Joseph covariance updates, chi-square outlier rejection,
   stationary drift suppression and bounded, explicitly labelled dead reckoning.
+- While stationary, the held position is recorded and queued for upload every
+  `stationaryIntervalSeconds` (30 seconds by default). A new accepted estimate replaces it only if its
+  smoothed accuracy improves. The published position approaches the best anchor at up to
+  0.2 m/s; its reported uncertainty includes the remaining distance to that anchor.
+  Departure detection remains independent. Delivery depends on connectivity and batching.
+  Stationary records include the latest accepted raw fix and its original `observedAtMs`.
+  The same fix may be repeated when no newer one is available; `deviceTimeMs` is the record time.
 - Durable protected offline queue, owner partitioning, 16-byte secure IDs,
   at-least-once JSON-RPC delivery and exact FIFO-prefix acknowledgements.
 - Clock consistency and mock/teleport checks; Android GNSS interference
@@ -105,3 +112,20 @@ configuration are mandatory. Force-stop/force-quit, system restrictions or
 disabled location can stop tracking. No platform guarantees exactly 1 Hz or
 uninterrupted execution. Background location must be disclosed to users and
 meet the host application's store/privacy requirements.
+# Tracker statistics
+
+`TrackerState.statistics` provides source acquisition counts before filtering, rejection
+counts by reason, points enqueued during the current runtime, and distances between
+successive newly enqueued points. `stationaryTrackMeters` counts only segments whose two
+endpoints are stationary; it includes gradual anchor refinement and is not server mileage.
+Each newly queued point carries `trackIncrementMeters` and `phantomIncrementMeters`:
+the same distance increments used by these counters. The first point after a runtime
+reset has zero increments; older queued points may omit both fields. Deploy a server
+that accepts these fields before updating clients.
+`stationaryDriftMetersBySource` sums each stop's maximum accepted raw-fix displacement
+from that source's first accepted fix at the stop; this is not the distance travelled.
+The dead-reckoning error is measured between the last autonomous prediction and the first
+accepted GPS/fused raw fix following it. Clock offsets and GNSS signal readings expire when
+their evidence is no longer fresh. Counters do not include points queued before this runtime.
+Android service start and sticky-restart counters are persisted on the device since app
+data was last cleared. A sticky restart is counted only when the host permits restoration.

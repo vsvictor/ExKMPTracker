@@ -338,9 +338,11 @@ class TrackThrottleTests {
         throttle.recorded(point())
         assertTrue(throttle.shouldRecord(point(time = 2.0, source = LocationSource.stationary)))
         throttle.recorded(point(source = LocationSource.stationary))
-        assertFalse(throttle.shouldRecord(point(time = 11.0, source = LocationSource.stationary)))
-        assertFalse(throttle.shouldRecord(point(time = 200.0, lat = 50.001, accuracy = 3.0,
-            source = LocationSource.stationary)))
+        assertFalse(throttle.shouldRecord(point(time = 30.999, source = LocationSource.stationary)))
+        assertTrue(throttle.shouldRecord(point(time = 31.0, source = LocationSource.stationary)))
+        throttle.recorded(point(time = 31.0, source = LocationSource.stationary))
+        assertFalse(throttle.shouldRecord(point(time = 60.999, source = LocationSource.stationary)))
+        assertTrue(throttle.shouldRecord(point(time = 61.0, source = LocationSource.stationary)))
     }
 
     @Test fun reportedSpeedWithoutGroundTrackDoesNotRecord() {
@@ -365,6 +367,15 @@ class TrackThrottleTests {
         assertEquals(20.0, throttle.flushIntervalSeconds(4.0))
         assertEquals(10.0, throttle.flushIntervalSeconds(8.0))
         assertEquals(5.0, throttle.flushIntervalSeconds(20.0))
+        assertEquals(30.0, throttle.flushIntervalSeconds(0.0, stationary = true))
+        assertEquals(30.0, throttle.flushIntervalSeconds(0.0, stationary = false))
+        val debug = TrackThrottle(TrackerConfig(stationaryIntervalSeconds = 5.0))
+        debug.recorded(point(source = LocationSource.stationary))
+        assertFalse(debug.shouldRecord(point(time = 5.999, source = LocationSource.stationary)))
+        assertTrue(debug.shouldRecord(point(time = 6.0, source = LocationSource.stationary)))
+        assertEquals(5.0, debug.flushIntervalSeconds(0.0, stationary = true))
+        assertEquals(30.0, debug.flushIntervalSeconds(0.0, stationary = false))
+        assertFailsWith<IllegalArgumentException> { TrackerConfig(stationaryIntervalSeconds = 0.0) }
     }
 }
 
@@ -378,7 +389,7 @@ class StopAnchorTests {
     @Test fun fixedAnchorDoesNotDriftAndUncertaintyGrows() {
         val stop = StopAnchor()
         stop.begin(estimate())
-        repeat(30) { stop.add(fix(lat = 50.00001 + (it % 2) * 0.00001)) }
+        repeat(30) { stop.add(estimate().copy(latitude = 50.00001 + (it % 2) * 0.00001)) }
         val held = assertNotNull(stop.estimate(31.0))
         val later = assertNotNull(stop.estimate(61.0))
         assertEquals(50.0, held.latitude, 1e-9)
@@ -412,11 +423,46 @@ class StopAnchorTests {
         assertTrue(later.accuracyMeters < assertNotNull(stop.estimate(61.0)).accuracyMeters)
     }
 
-    @Test fun networkAnchorIsReplacedByFirstPreciseFix() {
+    @Test fun anchorMovesGraduallyOnlyTowardMoreAccurateSmoothedEstimates() {
         val stop = StopAnchor()
-        stop.begin(estimate(LocationSource.network), network = true)
-        stop.add(fix(lat = 50.0001))
-        assertEquals(50.0001, assertNotNull(stop.estimate(2.0)).latitude)
+        stop.begin(estimate())
+        stop.add(estimate().copy(latitude = 50.0001, accuracyMeters = 9.0, monotonicSeconds = 2.0))
+        stop.add(estimate().copy(latitude = 50.0002, accuracyMeters = 8.0, monotonicSeconds = 3.0))
+        assertEquals(50.0, assertNotNull(stop.estimate(3.0, 3.0)).latitude)
+        stop.add(estimate().copy(latitude = 50.0003, accuracyMeters = 5.0, monotonicSeconds = 4.0))
+        val improved = assertNotNull(stop.estimate(4.0, 4.0))
+        assertEquals(50.0, improved.latitude, 1e-9)
+        val targetDistance = distanceMeters(50.0, 30.0, 50.0003, 30.0)
+        assertEquals(5.0 + targetDistance, improved.accuracyMeters, 1e-6)
+        stop.add(estimate().copy(latitude = 50.0004, accuracyMeters = 6.0, monotonicSeconds = 5.0))
+        val later = assertNotNull(stop.estimate(9.0, 9.0))
+        assertEquals(1.0, distanceMeters(improved.latitude, improved.longitude, later.latitude, later.longitude), 1e-6)
+        assertEquals(5.0 + targetDistance - 1.0, later.accuracyMeters, 1e-6)
+        val arrived = assertNotNull(stop.estimate(204.0, 204.0))
+        assertEquals(50.0003, arrived.latitude, 1e-9)
+        assertEquals(5.0, arrived.accuracyMeters, 1e-8)
+    }
+
+    @Test fun improvedTargetDuringTransitionHasNoJumpAndFollowsShortestDatelinePath() {
+        val stop = StopAnchor()
+        stop.begin(estimate().copy(latitude = 0.0, longitude = 179.99999))
+        stop.add(estimate().copy(latitude = 0.0, longitude = -179.99999, accuracyMeters = 6.0, monotonicSeconds = 2.0))
+        val before = assertNotNull(stop.estimate(7.0, 7.0))
+        assertEquals(1.0, distanceMeters(0.0, 179.99999, before.latitude, before.longitude), 1e-6)
+        stop.add(estimate().copy(latitude = 0.00001, longitude = -179.99999, accuracyMeters = 5.0, monotonicSeconds = 7.0))
+        val after = assertNotNull(stop.estimate(7.0, 7.0))
+        assertEquals(0.0, distanceMeters(before.latitude, before.longitude, after.latitude, after.longitude), 1e-6)
+        val next = assertNotNull(stop.estimate(12.0, 12.0))
+        assertTrue(distanceMeters(after.latitude, after.longitude, next.latitude, next.longitude) <= 1.000001)
+        assertTrue(next.accuracyMeters >= 5.0 + distanceMeters(next.latitude, next.longitude, 0.00001, -179.99999) - 1e-6)
+    }
+
+    @Test fun refiningAnchorDoesNotHideDeparture() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        stop.add(estimate().copy(latitude = 50.0003, accuracyMeters = 5.0, monotonicSeconds = 2.0))
+        assertFalse(stop.shouldRelease(fix(time = 3.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
+        assertTrue(stop.shouldRelease(fix(time = 4.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
     }
 }
 
