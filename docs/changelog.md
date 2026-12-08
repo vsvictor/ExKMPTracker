@@ -2,6 +2,22 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.17
+
+- Stationary holds are recorded periodically using `stationaryIntervalSeconds`
+  (30 seconds by default). The best accepted anchor is retained, refined
+  positions are smoothed, and records preserve the latest raw fix and its
+  original observation time.
+- Each newly queued point includes `trackIncrementMeters` and
+  `phantomIncrementMeters`; `TrackerStatistics` exposes acquisition/rejection
+  counts, distances, stationary drift, dead-reckoning recovery/error, clock
+  offsets and GNSS signal readings.
+- Android `serviceStarts` and `serviceRestarts` counters persist across process
+  lifetimes until app data is cleared.
+- Cooperative vision supports the four-class Ukrainian YOLO model. Vehicle
+  classification is not inferred when the host has not configured an ego class,
+  and a COCO `bus` detection is not relabelled as a trolleybus.
+
 ## 1.1.6
 
 A coarse fix that is too inaccurate to publish still anchors the next jump check.
@@ -80,10 +96,8 @@ timestamp is not a new measurement.
 
 ## 1.1.0
 
-Compared with library **1.0.0** and with the Flutter TMSDriver specification that
-`docs/tracking.uk.md` and `docs/traffic.uk.md` originally copied. The library was
-already Kotlin Multiplatform in 1.0.0. This release changes filter, stop and vision
-behaviour. It does not rewrite the tracker in Rust.
+Compared with library **1.0.0**, this release changes filter, stop and vision
+behaviour. The library remains Kotlin Multiplatform.
 
 ### Position acceptance
 
@@ -166,8 +180,7 @@ Play Services TFLite is not used. Letterboxing is unchanged. iOS still uses
 
 ### Documentation
 
-`docs/tracking.md` and `docs/tracking.uk.md` describe this pipeline. They no longer
-describe a Flutter UI isolate, a Dart `MapMatcher`, `sensors_plus`, or Room.
+`docs/tracking.md` and `docs/tracking.uk.md` describe this pipeline.
 `docs/traffic.md` and `docs/traffic.uk.md` describe `TrafficCounter`: an Android UID
 baseline taken at counter creation, and an iOS method that throws. This repository
 has no statistics screen.

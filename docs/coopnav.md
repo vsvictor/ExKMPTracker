@@ -2,8 +2,8 @@
 
 [Українська](coopnav.uk.md)
 
-The scope includes autonomous EKF and opt-in cooperative positioning from
-`XRNavi/docs/Req.md`. MoQ, video encoding and GPU offload remain unimplemented.
+The scope includes autonomous EKF and opt-in cooperative positioning. Section 3
+(MoQ transport/video offload) remains unimplemented.
 The optional [native vision module](vision.md) requires host-supplied licensed
 model assets, calibrated optics/extrinsics and timestamped camera frames.
 
@@ -172,12 +172,13 @@ session and its driver/brand. Merely constructing `TrackingSession` does not
 grant access. Configure the plugin's trusted session-authorizer dependency in
 the server host; never accept a driver's client-provided IDs as proof of ownership.
 
-At most 100 points are sent per call, at least ten seconds between flushes.
+At most 100 points are sent per call. Flush cadence is speed-scaled (5–30 s
+while moving, 30 s by default while a stationary hold is active).
 The client deletes only the accepted FIFO prefix in one storage transaction;
 timeouts, authentication errors and malformed acknowledgements preserve data.
 Delivery is at least once: after a lost response the same IDs are resent.
 Redis durability and deduplication retention must be configured according to
-the server instructions in `/Users/victor/ExServerTracker/README.md`.
+the [ExServerTracker deployment guide](https://github.com/vsvictor/ExServerTracker).
 In-memory server storage is development-only and cannot provide crash durability.
 
 ## Storage and migration
@@ -186,10 +187,9 @@ See [SQLCipher storage](storage.md) for native key management and migration.
 Do not delete an existing queue, its encryption keys or app data when upgrading.
 Storage errors are explicit, not converted into an empty queue.
 
-The previous HTTPS helpers are now optional compatibility code in
-`:tracker-http`. A host using those classes must add
-`implementation("com.exkmptracker:tracker-http:1.1.6")`; Swift hosts build
-`:tracker-http:assembleExKMPTrackerHttpReleaseXCFramework` and link that
-framework **instead of** the core framework, not alongside it. They are not the
-transport for this CoopNav backend, whose AuthPlugin expects credentials in
-RPC parameters. New integrations should use the existing host connection.
+The source repository also contains the legacy `:tracker-http` compatibility
+module, but the release workflow publishes the core `tracker` artifact only.
+Hosts that still require those HTTP helpers must build the module from this
+source tree; it is not the transport for this CoopNav backend, whose AuthPlugin
+expects credentials in RPC parameters. New integrations should use the host's
+existing authenticated connection.

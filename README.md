@@ -12,10 +12,11 @@ The tracker runs independently of the host's UI while the OS permits execution.
 
 This is a library, not a map application or an independently installable APK.
 No backend address, credentials or confirmed driver identity is bundled.
-This delivery implements **CoopNav phases 1 and 2** from `XRNavi/docs/Req.md`.
-Defaults are `section(1, true)`, `section(2, false)`, `section(3, false)`.
-Phase 2 requires explicitly injected vision/model/calibration and server configuration;
-MoQ offload (phase 3) is not implemented and cannot be enabled.
+The tracker provides autonomous positioning (section 1) and optional cooperative
+positioning (section 2). A new runtime starts with `section(1, true)`,
+`section(2, false)`, and `section(3, false)`. Section 2 requires explicitly
+injected vision/model/calibration and server configuration. Section 3 (MoQ
+offload) is not implemented and cannot be enabled.
 
 ## Features
 
@@ -96,6 +97,19 @@ GitHub Packages Maven repository and depend on a released version without the br
 selector. Match the Kotlin/AGP toolchain in this build. For Swift, build and link the
 XCFramework described in the iOS guide.
 
+## Documentation
+
+- [Integration overview](docs/exkmptracker-integration.md) (English and Ukrainian)
+- [Android](docs/android.md) · [Українською](docs/android.uk.md)
+- [iOS](docs/ios.md) · [Українською](docs/ios.uk.md)
+- [Tracking pipeline](docs/tracking.md) · [Українською](docs/tracking.uk.md)
+- [Algorithm summary](docs/algorithm.md) · [Українською](docs/algorithm.uk.md)
+- [CoopNav and section controls](docs/coopnav.md) · [Українською](docs/coopnav.uk.md)
+- [On-device vision](docs/vision.md) · [Українською](docs/vision.uk.md)
+- [Encrypted storage](docs/storage.md) · [Українською](docs/storage.uk.md)
+- [Traffic counters](docs/traffic.md) · [Українською](docs/traffic.uk.md)
+- [Changelog](docs/changelog.md) · [Українською](docs/changelog.uk.md)
+
 ## Build
 
 Requirements: JDK 21, Android SDK 37, and Xcode with iOS SDKs for Apple targets.
@@ -132,14 +146,16 @@ meet the host application's store/privacy requirements.
 counts by reason, points enqueued during the current runtime, and distances between
 successive newly enqueued points. `stationaryTrackMeters` counts only segments whose two
 endpoints are stationary; it includes gradual anchor refinement and is not server mileage.
-Each newly queued point carries `trackIncrementMeters` and `phantomIncrementMeters`:
-the same distance increments used by these counters. The first point after a runtime
-reset has zero increments; older queued points may omit both fields. Deploy a server
-that accepts these fields before updating clients.
+Each newly queued point carries `trackIncrementMeters`, the distance from the preceding
+newly queued point, and `phantomIncrementMeters`, which is non-zero only between successive
+stationary points. These are the increments used by the in-memory counters; the first point
+after a runtime reset has zero increments, while older persisted points may omit both fields.
+Deploy a server that accepts these fields before updating clients.
 `stationaryDriftMetersBySource` sums each stop's maximum accepted raw-fix displacement
 from that source's first accepted fix at the stop; this is not the distance travelled.
 The dead-reckoning error is measured between the last autonomous prediction and the first
 accepted GPS/fused raw fix following it. Clock offsets and GNSS signal readings expire when
 their evidence is no longer fresh. Counters do not include points queued before this runtime.
-Android service start and sticky-restart counters are persisted on the device since app
-data was last cleared. A sticky restart is counted only when the host permits restoration.
+`serviceStarts` and `serviceRestarts` are Android-only counters persisted on-device until app
+data is cleared. A sticky restart is counted only when the host permits session restoration;
+they are `null` on platforms without these service lifecycle counters.

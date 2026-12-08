@@ -4,7 +4,6 @@
 
 The behavioral source is [tracking](tracking.md) and [traffic](traffic.md).
 Changes since 1.0.0 are in the [changelog](changelog.md).
-This project is an independent implementation, not a Flutter wrapper.
 The rules below describe enabled section 1. See [CoopNav sections](coopnav.md)
 for raw pass-through when section 1 is off and the optional cooperative branch.
 
@@ -133,21 +132,28 @@ worsening or a recovery to ≤ 25 m also record immediately. A step under 30 m
 while both speeds stay under 3 m/s does not record. Reported speed that the
 ground track does not support does not record either. Repeating a stationary
 anchor does not record again, even when the copies differ. Ingest follows the
-same scale: 30 s while slow, 10 s at 8 m/s, and 5 s at highway speed. The server
-stores every accepted point and does not choose this cadence.
+same speed scale: 30 s at 2 m/s and below, 10 s at 8 m/s, and 5 s at 20 m/s
+and above. While a stationary hold is active, both recording and flush use
+`stationaryIntervalSeconds` (30 s by default). The server stores every accepted
+point and does not choose this cadence.
 The throttle commits only after durable append succeeds. Prediction/stationary
 points have null raw fields; network points omit speed/course via JSON null.
-Identifiers contain 16 secure random bytes in lowercase hex.
+Identifiers contain 16 secure random bytes in lowercase hex. Each new point also
+contains `trackIncrementMeters` (distance from the preceding new point) and
+`phantomIncrementMeters` (the same distance only for consecutive stationary
+points); older queued points may not have these optional fields.
 
 Queues are partitioned by **both** `driverId` and `brandId` and use native
 SQLCipher databases. Platform key protection, migration from the earlier
 SQLite/protected-file queues and backup constraints are covered in
 [storage](storage.md).
 
-Every ≥ 10 seconds, upload at most 100 FIFO points. Server time is refreshed
-after 60 seconds; references expire after 300 seconds. A flush has a 30-second
-timeout. Errors remain visible in `TrackerState.error` and are logged; the next
-interval retries without deleting data.
+At the speed-scaled flush interval, upload at most 100 FIFO points. This interval
+is 5–30 seconds while moving and is `stationaryIntervalSeconds` during a held
+stop (30 seconds by default). Server time is refreshed after 60 seconds;
+references expire after 300 seconds. A flush has a 30-second timeout. Errors
+remain visible in `TrackerState.error` and are logged; the next interval retries
+without deleting data.
 
 `acceptedIds` must contain unique members of the submitted batch. Only its
 accepted FIFO prefix is removed atomically. An unaccepted head or malformed
