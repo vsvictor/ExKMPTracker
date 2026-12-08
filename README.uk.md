@@ -1,4 +1,4 @@
-# ExKMPTracker 1.1.6
+# ExKMPTracker 1.1.17
 
 [English](README.md)
 
@@ -73,15 +73,30 @@ JSON-RPC-2-Client-KMP хоста. Ядро не відкриває мереже�
 Попередні Ktor-адаптери перенесені до окремого необов'язкового модуля
 `:tracker-http`; ядро CoopNav їх не використовує й не потребує.
 
-У `settings.gradle.kts` проєкту-споживача додайте composite build:
+Щоб використовувати актуальну гілку `main` з іншого Gradle-проєкту, додайте
+це джерело до його `settings.gradle.kts`:
 
 ```kotlin
-includeBuild("/Users/victor/ExKMPTracker")
+sourceControl {
+    gitRepository(uri("https://github.com/vsvictor/ExKMPTracker.git")) {
+        producesModule("com.exkmptracker:tracker")
+    }
+}
 ```
 
-Потім — `implementation("com.exkmptracker:tracker:1.1.6")` у потрібному
-KMP source set або Android-модулі. Версії Kotlin/AGP мають бути сумісні
-з цією збіркою. Для Swift зберіть і підключіть XCFramework за інструкцією iOS.
+Потім оголосіть залежність у модулі-споживачі:
+
+```kotlin
+implementation("com.exkmptracker:tracker:1.1.17") {
+    version { branch = "main" }
+}
+```
+
+Gradle отримує код вибраної гілки й збирає його з вихідних файлів; потрібні `git`
+і доступ до мережі, але локальна копія не потрібна. Для стабільного опублікованого
+релізу налаштуйте Maven-репозиторій GitHub Packages і вкажіть версію релізу без
+вибору гілки. Версії Kotlin/AGP мають бути сумісні з цією збіркою. Для Swift зберіть
+і підключіть XCFramework за інструкцією iOS.
 
 ## Збирання
 
