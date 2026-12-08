@@ -2,9 +2,9 @@
 
 [Українською](tracking.uk.md) | **English**
 
-This document describes the ExKMPTracker 1.1.6 positioning pipeline: sources,
+This document describes the ExKMPTracker 1.1.17 positioning pipeline: sources,
 estimation, predictions, and the path of a point from a native event to server
-acknowledgement. It is a Kotlin Multiplatform implementation, not a Flutter wrapper.
+acknowledgement.
 The short contract is in [algorithm.md](algorithm.md).
 
 Key files:
@@ -31,7 +31,7 @@ Key files:
                                                                            ▼
                                                         encrypted SQLCipher queue (FIFO)
                                                                           │
-                                                    flush every ≥ 10 s, batch ≤ 100
+                                                    speed-scaled flush, batch ≤ 100
                                                                           ▼
                                                     JSON-RPC `tracking.ingest` ──▶ FIFO ack
 ```
@@ -394,18 +394,32 @@ Queued point contents:
 | `id` | 16 random bytes in hex — the idempotency key |
 | `rawLatitude` / `rawLongitude` / `rawAccuracyMeters` | Provider fix; `null` for predicted and stationary points |
 | `smoothedLatitude` / `smoothedLongitude` / `smoothedAccuracyMeters` | EKF output (the same 68% convention) |
-| `speedMps`, `bearingDegrees` | EKF speed and course; omitted for `network` points |
+| `speedMps`, `bearingDegrees` | EKF speed and course; JSON `null` for `network` points |
 | `deviceTimeMs` | Device wall clock at append time |
 | `observedAtMs` | Observation time of the fix |
-| `source` | `fused` / `gps` / `network` / `deadReckoning` / `stationary` |
+| `source` | `fused` / `gps` / `network` / `deadReckoning` / `stationary` / `cooperative` |
 | `isMock` | Mock flag of the last trusted fix |
 | `flags` | Active trust flags (`deviceTimeMismatch`, `gnssTimeUnverified`, `networkFallback`, `suspectedInterference`, …) |
+| `trackIncrementMeters` | Smoothed distance from the preceding newly queued point; zero for the first point in a runtime |
+| `phantomIncrementMeters` | `trackIncrementMeters` only when this and the preceding point are both stationary; otherwise zero |
+
+Both increment fields are omitted from serialized legacy points when null. The
+current runtime writes them on each newly recorded point, including zero on the
+first point. A server must accept these fields before clients that send them are
+deployed.
+
+`TrackerState.statistics` provides source acquisition and rejection counts,
+`enqueuedPoints`, total `trackMeters`, stationary-only `stationaryTrackMeters`,
+stop drift by source, dead-reckoning error/recovery counts, server and GNSS clock
+offsets, and GNSS C/N0 readings. `serviceStarts` and `serviceRestarts` are
+Android-only persistent service lifecycle counters; they are null on iOS.
 
 ## 9. Delivery: flush and acknowledgement
 
 Each tick schedules one request outside the event handler when the speed-scaled flush
 interval has elapsed. With the default config that is **30 s** at 2 m/s and below,
-**10 s** at 8 m/s, and **5 s** from 20 m/s up, clamped to 5–30 s. The result returns
+**10 s** at 8 m/s, and **5 s** from 20 m/s up, clamped to 5–30 s. During a held stop,
+flush uses `stationaryIntervalSeconds` (30 s by default). The result returns
 as `Message.Flushed`. The timeout is 30 s. An empty queue does not call
 `tracking.ingest`. The server stores every accepted point and does not thin or
 retime the track. Flush:

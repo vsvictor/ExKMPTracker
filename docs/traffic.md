@@ -9,7 +9,7 @@ The `TrafficCounter` port exposes two synchronous methods, not a `Future`:
 
 `AndroidTrafficCounter` reads `TrafficStats.getUidRxBytes` and `getUidTxBytes` for
 `Process.myUid()`. The baseline is the value when that counter instance is created,
-not Flutter engine attach and not process start. Each call returns the difference,
+not when the tracker runtime or an observation is attached. Each call returns the difference,
 floored at zero. The totals cover every component of the UID: JSON-RPC, TLS/QUIC
 overhead, map downloads and the foreground service. This is UID byte accounting, not
 a packet capture: link-layer framing and other UIDs are excluded. The values live
