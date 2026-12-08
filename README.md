@@ -1,4 +1,4 @@
-# ExKMPTracker 1.1.6
+# ExKMPTracker 1.1.17
 
 [Українська](README.uk.md)
 
@@ -71,16 +71,30 @@ opens no network connections. Swift hosts can implement `TrackingRpcClient` and 
 The former Ktor adapters moved to the separate, optional `:tracker-http` module;
 they are not used by the CoopNav core or required for its integration.
 
-To consume from another Gradle project, add this composite build to its
-`settings.gradle.kts`:
+To consume the current `main` branch from another Gradle project, add this source
+repository to its `settings.gradle.kts`:
 
 ```kotlin
-includeBuild("/Users/victor/ExKMPTracker")
+sourceControl {
+    gitRepository(uri("https://github.com/vsvictor/ExKMPTracker.git")) {
+        producesModule("com.exkmptracker:tracker")
+    }
+}
 ```
 
-Then add `implementation("com.exkmptracker:tracker:1.1.6")` in the appropriate
-KMP source set or Android module. Match the Kotlin/AGP toolchain in this build.
-For Swift, build and link the XCFramework described in the iOS guide.
+Then declare the dependency in the consumer module:
+
+```kotlin
+implementation("com.exkmptracker:tracker:1.1.17") {
+    version { branch = "main" }
+}
+```
+
+Gradle fetches and builds the selected branch from source; this requires `git` and
+network access, but no local checkout. For a stable published release, configure the
+GitHub Packages Maven repository and depend on a released version without the branch
+selector. Match the Kotlin/AGP toolchain in this build. For Swift, build and link the
+XCFramework described in the iOS guide.
 
 ## Build
 
