@@ -30,15 +30,26 @@ class RpcTrackingTransportTests {
         assertEquals(listOf(point.id), RpcTrackingTransport(rpc).ingest(session, listOf(point)))
         val (method, params) = rpc.requests.single()
         assertEquals("tracking.ingest", method)
-        assertEquals(setOf("sessionId", "driverId", "brandId", "points"), params.keys)
+        assertEquals(setOf("sessionId", "driverId", "brandId", "vehicleId", "points"), params.keys)
         assertEquals("confirmed", params["sessionId"]!!.jsonPrimitive.content)
         assertEquals("driver", params["driverId"]!!.jsonPrimitive.content)
         assertEquals("brand", params["brandId"]!!.jsonPrimitive.content)
+        assertEquals(JsonNull, params["vehicleId"])
         val encoded = params["points"]!!.jsonArray.single().jsonObject
         assertEquals(JsonNull, encoded["rawLatitude"])
         assertEquals("deadReckoning", encoded["source"]!!.jsonPrimitive.content)
         assertFalse("trackIncrementMeters" in encoded)
         assertFalse("phantomIncrementMeters" in encoded)
+    }
+
+    @Test fun sendsVehicleIdAlongsideDriverAndBrand() = runTest {
+        val rpc = Rpc(buildJsonObject { putJsonArray("acceptedIds") { add(point.id) } })
+        val withVehicle = TrackingSession.fromConfirmedShift("confirmed", "driver", "brand", "vehicle-7")
+        RpcTrackingTransport(rpc).ingest(withVehicle, listOf(point))
+        val params = rpc.requests.single().second
+        assertEquals("vehicle-7", params["vehicleId"]!!.jsonPrimitive.content)
+        assertEquals("driver", params["driverId"]!!.jsonPrimitive.content)
+        assertEquals("brand", params["brandId"]!!.jsonPrimitive.content)
     }
 
     @Test fun preservesMileageIncrementsOnUploadAndRetry() = runTest {
