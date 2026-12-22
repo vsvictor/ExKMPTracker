@@ -30,6 +30,7 @@ class RpcTrackingTransport(private val rpc: TrackingRpcTransport) : TrackingTran
             put("sessionId", session.sessionId)
             put("driverId", session.identity.driverId)
             put("brandId", session.identity.brandId)
+            put("vehicleId", session.vehicleId)
             put("points", json.encodeToJsonElement(points))
         })
         val values = result["acceptedIds"] as? JsonArray ?: error("Missing acceptedIds")

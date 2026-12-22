@@ -39,6 +39,7 @@ class JsonRpcTrackingTransport(
             put("sessionId", session.sessionId)
             put("driverId", session.identity.driverId)
             put("brandId", session.identity.brandId)
+            put("vehicleId", session.vehicleId)
             put("points", json.encodeToJsonElement(points))
         })
         val accepted = result["acceptedIds"] as? JsonArray ?: error("Missing acceptedIds")

@@ -17,13 +17,20 @@ data class TrackingIdentity @Throws(IllegalArgumentException::class) constructor
 }
 
 @Serializable
-data class TrackingSession @Throws(IllegalArgumentException::class) constructor(val sessionId: String, val identity: TrackingIdentity) {
-    init { require(sessionId.isNotBlank()) { "Authenticated sessionId is required" } }
+data class TrackingSession @Throws(IllegalArgumentException::class) constructor(
+    val sessionId: String,
+    val identity: TrackingIdentity,
+    val vehicleId: String? = null,
+) {
+    init {
+        require(sessionId.isNotBlank()) { "Authenticated sessionId is required" }
+        require(vehicleId == null || vehicleId.isNotBlank()) { "vehicleId must not be blank when provided" }
+    }
 
     companion object {
         @Throws(IllegalArgumentException::class)
-        fun fromConfirmedShift(sessionId: String, performerId: String, brandId: String) =
-            TrackingSession(sessionId, TrackingIdentity(performerId, brandId))
+        fun fromConfirmedShift(sessionId: String, performerId: String, brandId: String, vehicleId: String? = null) =
+            TrackingSession(sessionId, TrackingIdentity(performerId, brandId), vehicleId)
     }
 }
 
