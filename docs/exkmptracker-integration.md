@@ -10,7 +10,7 @@ migration.
 
 ## Current source and toolchain
 
-The current source version is `1.1.17`. This repository uses Kotlin `2.4.20`,
+The current source version is `1.1.20`. This repository uses Kotlin `2.4.20`,
 Android Gradle Plugin `9.5.2`, JDK 21, Android SDK 37, and Gradle wrapper
 `9.5.1`. Keep consumer Kotlin/AGP versions compatible with this build.
 
@@ -28,7 +28,7 @@ sourceControl {
 Then select the module from `main`:
 
 ```kotlin
-implementation("com.exkmptracker:tracker:1.1.17") {
+implementation("com.exkmptracker:tracker:1.1.20") {
     version { branch = "main" }
 }
 ```
@@ -80,7 +80,7 @@ runtime і доставки описують [трекінг](tracking.uk.md) т
 
 ## Поточне джерело та інструментарій
 
-Поточна версія джерел — `1.1.17`. Репозиторій використовує Kotlin `2.4.20`,
+Поточна версія джерел — `1.1.20`. Репозиторій використовує Kotlin `2.4.20`,
 Android Gradle Plugin `9.5.2`, JDK 21, Android SDK 37 і Gradle wrapper `9.5.1`.
 Версії Kotlin/AGP у проєкті-споживачі мають бути сумісними зі збіркою.
 
@@ -98,7 +98,7 @@ sourceControl {
 Потім виберіть модуль із `main`:
 
 ```kotlin
-implementation("com.exkmptracker:tracker:1.1.17") {
+implementation("com.exkmptracker:tracker:1.1.20") {
     version { branch = "main" }
 }
 ```

@@ -408,6 +408,44 @@ class StopAnchorTests {
         assertTrue(stop.shouldRelease(fix(time = 3.0, lat = 50.0005, speed = 1.5)))
     }
 
+    @Test fun zeroSpeedMovementReleasesAfterConsistentDisplacedFixes() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+
+        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.0005)))
+        assertFalse(stop.shouldRelease(fix(time = 7.0, lat = 50.001)))
+        assertTrue(stop.shouldRelease(fix(time = 12.0, lat = 50.0015)))
+    }
+
+    @Test fun stableDisplacedFixClusterReleasesWithoutReportedSpeed() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+
+        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.001)))
+        assertFalse(stop.shouldRelease(fix(time = 7.0, lat = 50.001)))
+        assertFalse(stop.shouldRelease(fix(time = 12.0, lat = 50.001)))
+        assertTrue(stop.shouldRelease(fix(time = 17.0, lat = 50.001)))
+    }
+
+    @Test fun frequentStableDisplacedFixesReleaseAfterSustainedConfirmation() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+
+        for (second in 2..16) {
+            assertFalse(stop.shouldRelease(fix(time = second.toDouble(), lat = 50.001)))
+        }
+        assertTrue(stop.shouldRelease(fix(time = 17.0, lat = 50.001)))
+    }
+
+    @Test fun isolatedDisplacedFixDoesNotReleaseTheAnchor() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+
+        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.001)))
+        assertFalse(stop.shouldRelease(fix(time = 7.0)))
+        assertFalse(stop.shouldRelease(fix(time = 12.0, lat = 50.001)))
+    }
+
     @Test fun stationaryUncertaintyGrowthIsCapped() {
         val stop = StopAnchor()
         stop.begin(estimate())

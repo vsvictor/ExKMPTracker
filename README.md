@@ -1,4 +1,4 @@
-# ExKMPTracker 1.1.17
+# ExKMPTracker 1.1.20
 
 [Українська](README.uk.md)
 
@@ -29,8 +29,9 @@ offload) is not implemented and cannot be enabled.
   smoothed accuracy improves. The published position approaches the best anchor at up to
   0.2 m/s; its reported uncertainty includes the remaining distance to that anchor.
   Departure detection remains independent. Delivery depends on connectivity and batching.
-  Stationary records include the latest accepted raw fix and its original `observedAtMs`.
-  The same fix may be repeated when no newer one is available; `deviceTimeMs` is the record time.
+  Stationary records include the latest accepted raw fix and its original `observedAtMs` while
+  that fix is fresh (up to 10 seconds old). Older synthetic heartbeats omit raw coordinates and
+  use the record time for `observedAtMs`.
 - Durable protected offline queue, owner partitioning, 16-byte secure IDs,
   at-least-once JSON-RPC delivery and exact FIFO-prefix acknowledgements.
 - Clock consistency and mock/teleport checks; Android GNSS interference
@@ -86,7 +87,7 @@ sourceControl {
 Then declare the dependency in the consumer module:
 
 ```kotlin
-implementation("com.exkmptracker:tracker:1.1.17") {
+implementation("com.exkmptracker:tracker:1.1.20") {
     version { branch = "main" }
 }
 ```

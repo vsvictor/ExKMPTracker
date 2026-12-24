@@ -9,6 +9,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlin.math.*
 
+private const val MAX_POSITION_FIX_AGE_SECONDS = 10.0
+private const val RAW_OBSERVATION_TIME_SKEW_MS = 30_000.0
+
 class TrackerBloc(
     scope: CoroutineScope,
     private val clock: TrackerClock,
@@ -61,7 +64,7 @@ class TrackerBloc(
     private var filter = TrackingFilter(config)
     private var throttle = TrackThrottle(config)
     private var guard = TimeGuard()
-    private var stop = StopAnchor()
+    private var stop = StopAnchor(config.maxGnssAccuracyMeters)
     private var park = ParkedMotion()
     /** Published coordinate at the start of a parked blob. Noise must not move it. */
     private var parkHold: TrackEstimate? = null
@@ -229,7 +232,7 @@ class TrackerBloc(
             flushJob = null
             lastFlush = Double.NEGATIVE_INFINITY
             filter = TrackingFilter(config)
-            stop = StopAnchor()
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
@@ -530,7 +533,7 @@ class TrackerBloc(
             filter = TrackingFilter(config)
             throttle = TrackThrottle(config)
             guard = TimeGuard()
-            stop = StopAnchor()
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
             clearPark()
             lastRaw = null
             lastRecorded = null
@@ -568,7 +571,9 @@ class TrackerBloc(
             mutableState.value = state.value.copy(networkFixes = state.value.networkFixes + 1)
         }
         val age = now - fix.monotonicSeconds
-        if (!age.isFinite() || age <= -2.0 || age > 10.0) return reject("Fix outside -2..10 second age window")
+        if (!age.isFinite() || age <= -2.0 || age > MAX_POSITION_FIX_AGE_SECONDS) {
+            return reject("Fix outside -2..10 second age window")
+        }
         if (!state.value.sections.stage1) {
             require(listOf(fix.latitude, fix.longitude, fix.accuracyMeters, fix.speedMps, fix.bearingDegrees).all { it.isFinite() } &&
                 abs(fix.latitude) <= 90 && abs(fix.longitude) <= 180 && fix.accuracyMeters > 0) { "Invalid raw position" }
@@ -606,7 +611,7 @@ class TrackerBloc(
             freshCompass(now)?.let { compassOffset = wrapRadians((fix.bearingDegrees - it) * RADIANS) / RADIANS }
         }
         if (stop.shouldRelease(fix)) {
-            stop = StopAnchor()
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
@@ -789,7 +794,7 @@ class TrackerBloc(
         val moving = movingSince
         if (stop.active && moving != null && sample.monotonicSeconds - moving >= 5.0 &&
             sample.monotonicSeconds - lastPreciseTime > 5.0) {
-            stop = StopAnchor()
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
@@ -890,11 +895,29 @@ class TrackerBloc(
     private suspend fun record(estimate: TrackEstimate, raw: LocationFix?) {
         val active = session ?: return
         val now = clock.monotonicSeconds()
+        val deviceTimeMs = clock.wallTimeMs()
         val activeFlags = flags(now, estimate.source)
         mutableState.value = state.value.copy(estimate = estimate, flags = activeFlags,
             autonomousEstimate = if (estimate.source == LocationSource.cooperative)
                 state.value.autonomousEstimate else estimate)
         if (!throttle.shouldRecord(estimate)) return
+        val currentRaw = raw?.takeIf {
+            val age = now - it.monotonicSeconds
+            age.isFinite() && age > -2.0 && age <= MAX_POSITION_FIX_AGE_SECONDS
+        }
+        val pointFlags = activeFlags.toMutableSet()
+        if (raw != null && currentRaw == null) pointFlags += "rawFixStale"
+        val observedAtMs = currentRaw?.let { fix ->
+            val ageSeconds = (now - fix.monotonicSeconds).coerceAtLeast(0.0)
+            val monotonicObservedAtMs = deviceTimeMs - (ageSeconds * 1000.0).toLong()
+            val timeSkewMs = fix.observedAtMs.toDouble() - monotonicObservedAtMs.toDouble()
+            if (abs(timeSkewMs) > RAW_OBSERVATION_TIME_SKEW_MS) {
+                pointFlags += "rawObservationTimeRebased"
+                monotonicObservedAtMs
+            } else {
+                fix.observedAtMs
+            }
+        } ?: deviceTimeMs
         val matched = mapMatcher?.match(estimate) ?: estimate
         require(listOf(matched.latitude, matched.longitude, matched.accuracyMeters, matched.speedMps,
             matched.bearingDegrees).all { it.isFinite() } && abs(matched.latitude) <= 90 &&
@@ -908,15 +931,16 @@ class TrackerBloc(
         ) distance else 0.0
         val point = TrackPoint(
             id = idGenerator.newId(),
-            rawLatitude = raw?.latitude, rawLongitude = raw?.longitude, rawAccuracyMeters = raw?.accuracyMeters,
+            rawLatitude = currentRaw?.latitude, rawLongitude = currentRaw?.longitude,
+            rawAccuracyMeters = currentRaw?.accuracyMeters,
             smoothedLatitude = matched.latitude, smoothedLongitude = matched.longitude,
             smoothedAccuracyMeters = matched.accuracyMeters,
             speedMps = matched.speedMps.takeUnless { matched.source == LocationSource.network },
             bearingDegrees = matched.bearingDegrees.takeUnless { matched.source == LocationSource.network },
-            deviceTimeMs = clock.wallTimeMs(),
-            observedAtMs = raw?.observedAtMs ?: clock.wallTimeMs(),
-            source = matched.source, isMock = raw?.isMock ?: lastRaw?.isMock ?: false,
-            flags = activeFlags.sorted(),
+            deviceTimeMs = deviceTimeMs,
+            observedAtMs = observedAtMs,
+            source = matched.source, isMock = currentRaw?.isMock ?: lastRaw?.isMock ?: false,
+            flags = pointFlags.sorted(),
             trackIncrementMeters = distance,
             phantomIncrementMeters = phantomDistance,
         )

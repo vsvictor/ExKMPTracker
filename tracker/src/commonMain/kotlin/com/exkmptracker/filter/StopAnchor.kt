@@ -3,7 +3,9 @@ package com.exkmptracker.filter
 import com.exkmptracker.model.*
 import kotlin.math.*
 
-internal class StopAnchor {
+internal class StopAnchor(
+    private val maxDepartureAccuracyMeters: Double = 65.0,
+) {
     private var anchor: TrackEstimate? = null
     private var transitionStart: TrackEstimate? = null
     private var transitionStartedAt = 0.0
@@ -11,6 +13,7 @@ internal class StopAnchor {
     private var departureAnchor: TrackEstimate? = null
     private var began = 0.0
     private var departureSamples = 0
+    private val slowDepartureCandidates = mutableListOf<LocationFix>()
 
     val active: Boolean get() = anchor != null
 
@@ -25,21 +28,93 @@ internal class StopAnchor {
         departureAnchor = anchor
         began = estimate.monotonicSeconds
         departureSamples = 0
+        slowDepartureCandidates.clear()
     }
 
     /**
-     * A parked Doppler spike or one multipath jump is not a departure.
-     * Two consecutive non-network fixes must both be faster than 1 m/s and outside
-     * the hold radius before the anchor moves and mileage starts again.
+     * A parked Doppler spike or one multipath jump is not a departure. Fast fixes
+     * retain the two-sample speed-and-distance gate. If speed is missing or stuck at
+     * zero, a sustained, accurate position cluster or consistent movement outside
+     * the hold radius can release the anchor without trusting Doppler speed.
      */
     fun shouldRelease(fix: LocationFix): Boolean {
         val held = departureAnchor ?: return false
         if (fix.source == LocationSource.network) return false
+        if (!fix.accuracyMeters.isFinite() || fix.accuracyMeters <= 0.0 ||
+            !fix.monotonicSeconds.isFinite()
+        ) {
+            resetDepartureEvidence()
+            return false
+        }
         val moved = distanceMeters(held.latitude, held.longitude, fix.latitude, fix.longitude)
-        val leaving = fix.speedMps > RELEASE_SPEED_MPS &&
-            moved > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracyMeters)
-        departureSamples = if (leaving) departureSamples + 1 else 0
-        return departureSamples >= DEPARTURE_SAMPLES
+        val outsideHold = moved > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracyMeters)
+        if (!outsideHold) {
+            resetDepartureEvidence()
+            return false
+        }
+
+        if (fix.speedMps > RELEASE_SPEED_MPS) {
+            slowDepartureCandidates.clear()
+            departureSamples++
+            return departureSamples >= DEPARTURE_SAMPLES
+        }
+        departureSamples = 0
+        if (fix.accuracyMeters > maxDepartureAccuracyMeters) {
+            slowDepartureCandidates.clear()
+            return false
+        }
+
+        val previous = slowDepartureCandidates.lastOrNull()
+        if (previous != null && fix.monotonicSeconds - previous.monotonicSeconds > MAX_CANDIDATE_GAP_SECONDS) {
+            slowDepartureCandidates.clear()
+        }
+        if (slowDepartureCandidates.lastOrNull()?.monotonicSeconds?.let {
+                fix.monotonicSeconds <= it
+            } == true
+        ) {
+            return false
+        }
+        slowDepartureCandidates.add(fix)
+        if (slowDepartureCandidates.size > MAX_CANDIDATES) {
+            slowDepartureCandidates.removeAt(0)
+        }
+        return hasCorroboratedSlowDeparture()
+    }
+
+    private fun resetDepartureEvidence() {
+        departureSamples = 0
+        slowDepartureCandidates.clear()
+    }
+
+    private fun hasCorroboratedSlowDeparture(): Boolean {
+        if (slowDepartureCandidates.size < MIN_SLOW_CANDIDATES) return false
+        val first = slowDepartureCandidates.first()
+        val last = slowDepartureCandidates.last()
+        val duration = last.monotonicSeconds - first.monotonicSeconds
+        if (duration < MIN_SLOW_DEPARTURE_SECONDS) return false
+
+        val maxAccuracy = slowDepartureCandidates.maxOf(LocationFix::accuracyMeters)
+        val positions = slowDepartureCandidates
+        val pathMeters = positions.zipWithNext { a, b ->
+            distanceMeters(a.latitude, a.longitude, b.latitude, b.longitude)
+        }.sum()
+        val netMeters = distanceMeters(first.latitude, first.longitude, last.latitude, last.longitude)
+        val isConsistentMovement = netMeters >= max(MIN_PROGRESS_METERS, 1.5 * maxAccuracy) &&
+            pathMeters > 0.0 && netMeters / pathMeters >= MIN_PROGRESS_RATIO
+        if (isConsistentMovement) return true
+
+        if (positions.size < MIN_STABLE_CANDIDATES || duration < MIN_STABLE_DEPARTURE_SECONDS) return false
+        val clusterRadius = max(MIN_CLUSTER_RADIUS_METERS, 2.0 * maxAccuracy)
+        return positions.indices.all { firstIndex ->
+            (firstIndex + 1 until positions.size).all { secondIndex ->
+                distanceMeters(
+                    positions[firstIndex].latitude,
+                    positions[firstIndex].longitude,
+                    positions[secondIndex].latitude,
+                    positions[secondIndex].longitude,
+                ) <= clusterRadius
+            }
+        }
     }
 
     fun add(estimate: TrackEstimate, now: Double = estimate.monotonicSeconds) {
@@ -86,6 +161,15 @@ internal class StopAnchor {
         const val RELEASE_SPEED_MPS = 1.0
         const val RELEASE_DISTANCE_METERS = 20.0
         const val DEPARTURE_SAMPLES = 2
+        const val MIN_SLOW_CANDIDATES = 3
+        const val MIN_STABLE_CANDIDATES = 4
+        const val MAX_CANDIDATES = 20
+        const val MAX_CANDIDATE_GAP_SECONDS = 10.0
+        const val MIN_SLOW_DEPARTURE_SECONDS = 10.0
+        const val MIN_STABLE_DEPARTURE_SECONDS = 15.0
+        const val MIN_PROGRESS_METERS = 25.0
+        const val MIN_PROGRESS_RATIO = 0.75
+        const val MIN_CLUSTER_RADIUS_METERS = 30.0
         const val ACCURACY_GROWTH_CAP_METERS = 15.0
         const val TRANSITION_SPEED_MPS = 0.2
     }

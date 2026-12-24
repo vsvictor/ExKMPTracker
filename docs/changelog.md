@@ -2,6 +2,15 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.20
+
+- A stationary anchor now releases after sustained, accurate displacement or
+  consistent movement even when the location provider reports zero speed. A
+  single GPS jump still cannot release it.
+- Stationary heartbeats stop copying raw fixes older than 10 seconds. When a
+  raw observation timestamp disagrees with monotonic time by more than 30
+  seconds, it is rebased to the corresponding device time.
+
 ## 1.1.17
 
 - Stationary holds are recorded periodically using `stationaryIntervalSeconds`

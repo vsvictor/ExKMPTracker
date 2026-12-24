@@ -259,8 +259,16 @@ class TrackerBlocTests {
 
         val points = f.transport.batches.flatten().filter { it.source == LocationSource.stationary }
         assertEquals((0..3).map { (1L + it * interval) * 1_000L }, points.map { it.deviceTimeMs })
-        assertTrue(points.all { it.rawLatitude == 50.0 && it.rawLongitude == 30.0 && it.rawAccuracyMeters == 5.0 })
-        assertTrue(points.all { it.observedAtMs == 1_000L })
+        val rawBackedPoints = points.filter { it.rawLatitude != null }
+        val syntheticPoints = points.filter { it.rawLatitude == null }
+        assertTrue(rawBackedPoints.isNotEmpty())
+        assertTrue(rawBackedPoints.all {
+            it.rawLatitude == 50.0 && it.rawLongitude == 30.0 && it.rawAccuracyMeters == 5.0
+        })
+        assertTrue(rawBackedPoints.all { it.observedAtMs == 1_000L })
+        assertTrue(syntheticPoints.isNotEmpty())
+        assertTrue(syntheticPoints.all { it.observedAtMs == it.deviceTimeMs })
+        assertTrue(syntheticPoints.all { "rawFixStale" in it.flags })
         assertEquals(4, f.transport.batches.size)
         assertTrue(f.transport.batches.all { it.size == 1 })
         assertEquals(0, f.queue.size(session.identity))
@@ -292,10 +300,11 @@ class TrackerBlocTests {
         val heartbeat = f.transport.batches.flatten().last()
         assertEquals(LocationSource.stationary, heartbeat.source)
         assertNotEquals(improved.latitude, heartbeat.smoothedLatitude)
-        assertEquals(50.00001, heartbeat.rawLatitude)
-        assertEquals(30.0, heartbeat.rawLongitude)
-        assertEquals(4.0, heartbeat.rawAccuracyMeters)
-        assertEquals(2000L, heartbeat.observedAtMs)
+        assertNull(heartbeat.rawLatitude)
+        assertNull(heartbeat.rawLongitude)
+        assertNull(heartbeat.rawAccuracyMeters)
+        assertEquals(heartbeat.deviceTimeMs, heartbeat.observedAtMs)
+        assertContains(heartbeat.flags, "rawFixStale")
         assertEquals(31_000L, heartbeat.deviceTimeMs)
         assertEquals(0, f.queue.size(session.identity))
     }
@@ -331,7 +340,11 @@ class TrackerBlocTests {
             assertEquals(distance, assertNotNull(point.trackIncrementMeters), 1e-9)
             assertEquals(distance, assertNotNull(point.phantomIncrementMeters), 1e-9)
         }
-        assertTrue(points.drop(1).all { it.rawLatitude == 50.00009 && it.observedAtMs == 2_000L })
+        assertTrue(points.drop(1).dropLast(1).all {
+            it.rawLatitude == 50.00009 && it.observedAtMs == 2_000L
+        })
+        assertNull(points.last().rawLatitude)
+        assertEquals(points.last().deviceTimeMs, points.last().observedAtMs)
     }
 
     @Test fun stationaryRecordingUsesLatestAcceptedRawFixAndPreservesObservationTime() = runTest {
@@ -367,6 +380,41 @@ class TrackerBlocTests {
             assertEquals(4_500L, point.observedAtMs)
             assertTrue(point.deviceTimeMs > point.observedAtMs)
         }
+    }
+
+    @Test fun stationaryTicksDoNotReuseStaleRawFixes() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(stationaryIntervalSeconds = 5.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+
+        f.clock.now = 12.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+
+        val point = f.transport.batches.flatten().last()
+        assertEquals(LocationSource.stationary, point.source)
+        assertNull(point.rawLatitude)
+        assertNull(point.rawLongitude)
+        assertNull(point.rawAccuracyMeters)
+        assertEquals(point.deviceTimeMs, point.observedAtMs)
+        assertContains(point.flags, "rawFixStale")
+    }
+
+    @Test fun rawObservationTimestampIsRebasedWhenItDisagreesWithMonotonicTime() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.clock.now = 600.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.0, 30.0, 5.0, observedAtMs = 0L, monotonicSeconds = 600.0,
+            source = LocationSource.gps, speedMps = 0.0, bearingDegrees = 0.0,
+        )))
+        runCurrent()
+
+        val point = f.queue.peek(session.identity, 10).single()
+        assertEquals(point.deviceTimeMs, point.observedAtMs)
+        assertContains(point.flags, "rawObservationTimeRebased")
     }
 
     @Test fun stationaryPositionEventRecordsItsRawFixWhenIntervalIsDue() = runTest {
