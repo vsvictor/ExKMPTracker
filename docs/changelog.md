@@ -2,6 +2,12 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.22
+
+- Confirmed coordinate-derived travel cannot be re-anchored as stationary by
+  quiet IMU data and repeated zero-speed fixes; a new stationary dwell must be
+  confirmed first.
+
 ## 1.1.21
 
 - When GPS speed remains zero during confirmed travel, the tracker now reports

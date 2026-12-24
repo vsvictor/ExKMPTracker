@@ -656,7 +656,7 @@ class TrackerBloc(
             parkHold = estimate.copy(speedMps = 0.0)
         }
 
-        if (!stop.active && quietMotion(now) && fix.speedMps in 0.0..<0.5 &&
+        if (!stop.active && !movementConfirmed && quietMotion(now) && fix.speedMps in 0.0..<0.5 &&
             fix.source != LocationSource.network && slowSpeedConfirmed() && !pressureVeto(now)) {
             stationaryConfirmed = true
             movementConfirmed = false

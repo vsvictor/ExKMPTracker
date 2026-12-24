@@ -559,6 +559,10 @@ class TrackerBlocTests {
         assertEquals(LocationSource.gps, moving.source)
         assertTrue(moving.speedMps > 0.0)
 
+        for (i in 0..9) {
+            f.clock.now = 5.0 + i / 10.0
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(f.clock.now, 0.0, 0.0, 0.01)))
+        }
         for (second in 6..30) {
             f.clock.now = second.toDouble()
             f.bloc.dispatch(TrackerEvent.Position(LocationFix(latitudeAt(40.0), 30.0, 5.0,
