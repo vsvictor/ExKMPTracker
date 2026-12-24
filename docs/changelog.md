@@ -2,6 +2,12 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.21
+
+- When GPS speed remains zero during confirmed travel, the tracker now reports
+  speed derived from the accepted coordinate path. It reports zero only after
+  a stationary dwell is confirmed; uncertain speed remains unknown.
+
 ## 1.1.20
 
 - A stationary anchor now releases after sustained, accurate displacement or

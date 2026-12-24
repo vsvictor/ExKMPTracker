@@ -524,8 +524,9 @@ class TrackerBlocTests {
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00022, 30.0, 8.0, 4000, 4.0,
             LocationSource.gps, 2.0, 0.0)))
         runCurrent()
-        assertEquals(Activity.STILL, f.bloc.state.value.activity)
-        assertEquals(LocationSource.stationary, f.bloc.state.value.estimate?.source)
+        assertEquals(Activity.UNKNOWN, f.bloc.state.value.activity)
+        assertEquals(LocationSource.gps, f.bloc.state.value.estimate?.source)
+        assertTrue(assertNotNull(f.bloc.state.value.estimate).speedMps > 0.0)
         f.clock.now = 5.0
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00033, 30.0, 8.0, 5000, 5.0,
             LocationSource.gps, 2.0, 0.0)))
@@ -534,6 +535,39 @@ class TrackerBlocTests {
         // Posterior lags the raw 12 m steps. 0.00015° is about 17 m clear of the anchor.
         assertTrue(assertNotNull(f.bloc.state.value.estimate).latitude > 50.00015)
         assertEquals(LocationSource.gps, f.bloc.state.value.estimate?.source)
+    }
+
+    @Test fun zeroDopplerSpeedUsesConfirmedTravelAndOnlyReturnsToZeroWhenParked() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        repeat(10) { i ->
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(i / 10.0, 0.0, 0.0, 0.01)))
+        }
+        f.fix()
+        runCurrent()
+        assertEquals(LocationSource.stationary, f.bloc.state.value.estimate?.source)
+        assertEquals(0.0, assertNotNull(f.bloc.state.value.estimate).speedMps)
+
+        fun latitudeAt(meters: Double) = 50.0 + meters / 111_320.0
+        for ((time, meters) in listOf(3.0 to 6.0, 4.0 to 14.0, 5.0 to 24.0)) {
+            f.clock.now = time
+            f.bloc.dispatch(TrackerEvent.Position(LocationFix(latitudeAt(meters), 30.0, 5.0,
+                (time * 1000).toLong(), time, LocationSource.gps, 0.0, 0.0)))
+            runCurrent()
+        }
+        val moving = assertNotNull(f.bloc.state.value.estimate)
+        assertEquals(LocationSource.gps, moving.source)
+        assertTrue(moving.speedMps > 0.0)
+
+        for (second in 6..30) {
+            f.clock.now = second.toDouble()
+            f.bloc.dispatch(TrackerEvent.Position(LocationFix(latitudeAt(40.0), 30.0, 5.0,
+                second * 1000L, second.toDouble(), LocationSource.gps, 0.0, 0.0)))
+            runCurrent()
+        }
+        val parked = assertNotNull(f.bloc.state.value.estimate)
+        assertEquals(LocationSource.stationary, parked.source)
+        assertEquals(0.0, parked.speedMps)
     }
 
     @Test fun parkedDopplerNoiseDoesNotExtendTheTrack() = runTest {

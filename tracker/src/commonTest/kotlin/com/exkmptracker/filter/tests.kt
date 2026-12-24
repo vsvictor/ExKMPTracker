@@ -383,8 +383,8 @@ class StopAnchorTests {
     private fun estimate(source: LocationSource = LocationSource.gps) =
         TrackEstimate(50.0, 30.0, 8.0, 0.0, 0.0, 1.0, source)
     private fun fix(time: Double = 2.0, lat: Double = 50.0, accuracy: Double = 8.0, speed: Double = 0.0,
-                    source: LocationSource = LocationSource.gps) =
-        LocationFix(lat, 30.0, accuracy, (time * 1000).toLong(), time, source, speed)
+                    lon: Double = 30.0, source: LocationSource = LocationSource.gps) =
+        LocationFix(lat, lon, accuracy, (time * 1000).toLong(), time, source, speed)
 
     @Test fun fixedAnchorDoesNotDriftAndUncertaintyGrows() {
         val stop = StopAnchor()
@@ -401,30 +401,57 @@ class StopAnchorTests {
     @Test fun releaseNeedsTwoFastFixesBeyondTheHold() {
         val stop = StopAnchor()
         stop.begin(estimate())
-        assertFalse(stop.shouldRelease(fix(speed = 1.001)))
-        assertFalse(stop.shouldRelease(fix(lat = 50.001)))
-        assertFalse(stop.shouldRelease(fix(lat = 51.0, speed = 20.0, source = LocationSource.network)))
-        assertFalse(stop.shouldRelease(fix(lat = 50.0003, speed = 1.5)))
-        assertTrue(stop.shouldRelease(fix(time = 3.0, lat = 50.0005, speed = 1.5)))
+        assertNull(stop.confirmDeparture(fix(speed = 1.001)))
+        assertNull(stop.confirmDeparture(fix(lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(lat = 51.0, speed = 20.0, source = LocationSource.network)))
+        assertNull(stop.confirmDeparture(fix(lat = 50.0003, speed = 1.5)))
+        assertEquals(1.5, assertNotNull(
+            stop.confirmDeparture(fix(time = 3.0, lat = 50.0005, speed = 1.5)),
+        ).speedMps)
     }
 
     @Test fun zeroSpeedMovementReleasesAfterConsistentDisplacedFixes() {
         val stop = StopAnchor()
         stop.begin(estimate())
 
-        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.0005)))
-        assertFalse(stop.shouldRelease(fix(time = 7.0, lat = 50.001)))
-        assertTrue(stop.shouldRelease(fix(time = 12.0, lat = 50.0015)))
+        assertNull(stop.confirmDeparture(fix(time = 2.0, lat = 50.0005)))
+        assertNull(stop.confirmDeparture(fix(time = 7.0, lat = 50.001)))
+        assertTrue(assertNotNull(stop.confirmDeparture(fix(time = 12.0, lat = 50.0015))).speedMps > 0.0)
+    }
+
+    @Test fun curvedZeroSpeedMovementReleasesWithPositionDerivedSpeed() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        val centerLatitude = 50.0005
+        val radiusMeters = 20.0
+        val metersPerDegreeLongitude = 111_195.0 * cos(centerLatitude * PI / 180.0)
+        var departure: DepartureConfirmation? = null
+
+        for (index in 0..4) {
+            val angle = index * PI / 4.0
+            val northMeters = radiusMeters * cos(angle)
+            val eastMeters = radiusMeters * sin(angle)
+            departure = stop.confirmDeparture(fix(
+                time = 2.0 + index * 5.0,
+                lat = centerLatitude + northMeters / 111_195.0,
+                lon = 30.0 + eastMeters / metersPerDegreeLongitude,
+                accuracy = 5.0,
+            ))
+        }
+
+        assertTrue(assertNotNull(departure).speedMps > 0.0)
     }
 
     @Test fun stableDisplacedFixClusterReleasesWithoutReportedSpeed() {
         val stop = StopAnchor()
         stop.begin(estimate())
 
-        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.001)))
-        assertFalse(stop.shouldRelease(fix(time = 7.0, lat = 50.001)))
-        assertFalse(stop.shouldRelease(fix(time = 12.0, lat = 50.001)))
-        assertTrue(stop.shouldRelease(fix(time = 17.0, lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(time = 2.0, lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(time = 7.0, lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(time = 12.0, lat = 50.001)))
+        assertEquals(0.0, assertNotNull(
+            stop.confirmDeparture(fix(time = 17.0, lat = 50.001)),
+        ).speedMps)
     }
 
     @Test fun frequentStableDisplacedFixesReleaseAfterSustainedConfirmation() {
@@ -432,18 +459,20 @@ class StopAnchorTests {
         stop.begin(estimate())
 
         for (second in 2..16) {
-            assertFalse(stop.shouldRelease(fix(time = second.toDouble(), lat = 50.001)))
+            assertNull(stop.confirmDeparture(fix(time = second.toDouble(), lat = 50.001)))
         }
-        assertTrue(stop.shouldRelease(fix(time = 17.0, lat = 50.001)))
+        assertEquals(0.0, assertNotNull(
+            stop.confirmDeparture(fix(time = 17.0, lat = 50.001)),
+        ).speedMps)
     }
 
     @Test fun isolatedDisplacedFixDoesNotReleaseTheAnchor() {
         val stop = StopAnchor()
         stop.begin(estimate())
 
-        assertFalse(stop.shouldRelease(fix(time = 2.0, lat = 50.001)))
-        assertFalse(stop.shouldRelease(fix(time = 7.0)))
-        assertFalse(stop.shouldRelease(fix(time = 12.0, lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(time = 2.0, lat = 50.001)))
+        assertNull(stop.confirmDeparture(fix(time = 7.0)))
+        assertNull(stop.confirmDeparture(fix(time = 12.0, lat = 50.001)))
     }
 
     @Test fun stationaryUncertaintyGrowthIsCapped() {
@@ -499,8 +528,10 @@ class StopAnchorTests {
         val stop = StopAnchor()
         stop.begin(estimate())
         stop.add(estimate().copy(latitude = 50.0003, accuracyMeters = 5.0, monotonicSeconds = 2.0))
-        assertFalse(stop.shouldRelease(fix(time = 3.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
-        assertTrue(stop.shouldRelease(fix(time = 4.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
+        assertNull(stop.confirmDeparture(fix(time = 3.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
+        assertEquals(1.5, assertNotNull(
+            stop.confirmDeparture(fix(time = 4.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)),
+        ).speedMps)
     }
 }
 
@@ -522,6 +553,13 @@ class ParkedMotionTests {
         assertFalse(straight.observe(fix(1.0, lat = 50.0)))
         assertFalse(straight.observe(fix(8.0, lat = 50.00012)))
         assertFalse(straight.pinned())
+    }
+
+    @Test fun confirmedTravelExposesPositionDerivedSpeed() {
+        val moving = ParkedMotion()
+        assertFalse(moving.observe(fix(1.0, speed = 0.0)))
+        assertFalse(moving.observe(fix(9.0, lat = 50.0001, speed = 0.0)))
+        assertTrue(assertNotNull(moving.confirmedTravelSpeedMps) > 0.0)
     }
 
     @Test fun reversingDopplerPinsAndACurveDoesNot() {

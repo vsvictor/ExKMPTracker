@@ -68,6 +68,9 @@ class TrackerBloc(
     private var park = ParkedMotion()
     /** Published coordinate at the start of a parked blob. Noise must not move it. */
     private var parkHold: TrackEstimate? = null
+    private var stationaryConfirmed = false
+    private var movementConfirmed = false
+    private var confirmedMovementSpeedMps: Double? = null
     private var lastRaw: LocationFix? = null
     private var lastRecorded: TrackEstimate? = null
     private var lastStatisticsPoint: TrackPoint? = null
@@ -236,6 +239,7 @@ class TrackerBloc(
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
+            clearMotionClassification()
             throttle = TrackThrottle(config)
             pendingStill = false
             quietSamples = 0
@@ -504,6 +508,7 @@ class TrackerBloc(
                 flushJob?.cancel()
                 flushJob = null
                 session = null
+                clearMotionClassification()
                 mutableState.value = state.value.copy(running = false)
             }
             is TrackerEvent.PlatformError -> fail(event.message, null)
@@ -535,6 +540,7 @@ class TrackerBloc(
             guard = TimeGuard()
             stop = StopAnchor(config.maxGnssAccuracyMeters)
             clearPark()
+            clearMotionClassification()
             lastRaw = null
             lastRecorded = null
             lastStatisticsPoint = null
@@ -610,30 +616,54 @@ class TrackerBloc(
         if (state.value.activity == Activity.WALKING && fix.speedMps > 0.7 && fix.bearingDegrees >= 0) {
             freshCompass(now)?.let { compassOffset = wrapRadians((fix.bearingDegrees - it) * RADIANS) / RADIANS }
         }
-        if (stop.shouldRelease(fix)) {
+        val departure = stop.confirmDeparture(fix)
+        if (departure != null) {
             stop = StopAnchor(config.maxGnssAccuracyMeters)
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
+            stationaryConfirmed = departure.speedMps == 0.0
+            movementConfirmed = departure.speedMps > 0.0
+            confirmedMovementSpeedMps = departure.speedMps.takeIf { movementConfirmed }
         }
+
+        val hadParkSamples = park.hasSamples()
+        val parked = park.observe(fix)
+        park.confirmedTravelSpeedMps?.let { speed ->
+            stationaryConfirmed = false
+            movementConfirmed = true
+            confirmedMovementSpeedMps = speed
+            if (stop.active) {
+                stop = StopAnchor(config.maxGnssAccuracyMeters)
+                stationaryStatisticsOrigins.clear()
+                stationaryStatisticsMaxima.clear()
+            }
+        }
+        if (parked) {
+            stationaryConfirmed = true
+            movementConfirmed = false
+            confirmedMovementSpeedMps = null
+            if (!stop.active) {
+                filter.stationary()
+                stop.begin((parkHold ?: estimate).copy(monotonicSeconds = estimate.monotonicSeconds))
+            }
+            sensors.setStationary(true)
+            mutableState.value = state.value.copy(activity = Activity.STILL)
+            clearPark()
+        } else if (!park.hasSamples()) {
+            parkHold = null
+        } else if (!hadParkSamples && !stop.active) {
+            parkHold = estimate.copy(speedMps = 0.0)
+        }
+
         if (!stop.active && quietMotion(now) && fix.speedMps in 0.0..<0.5 &&
             fix.source != LocationSource.network && slowSpeedConfirmed() && !pressureVeto(now)) {
+            stationaryConfirmed = true
+            movementConfirmed = false
+            confirmedMovementSpeedMps = null
             filter.stationary()
             stop.begin(parkHold ?: estimate)
             clearPark()
-        }
-        if (!stop.active) {
-            val hadSamples = park.hasSamples()
-            val confirmed = park.observe(fix)
-            if (!hadSamples && park.hasSamples()) parkHold = estimate.copy(speedMps = 0.0)
-            if (confirmed) {
-                filter.stationary()
-                val origin = parkHold ?: estimate
-                clearPark()
-                stop.begin(origin.copy(monotonicSeconds = estimate.monotonicSeconds))
-            } else if (!park.hasSamples()) {
-                parkHold = null
-            }
         }
         if (state.value.activity == Activity.STILL && !stop.active) {
             sensors.setStationary(false)
@@ -669,7 +699,7 @@ class TrackerBloc(
         } else {
             record(pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate, fix)
         }
-        if (pendingStill) {
+        if (pendingStill && !movementConfirmed) {
             pendingStill = false
             activity(Activity.STILL)
         }
@@ -685,7 +715,8 @@ class TrackerBloc(
         } else if (raw != null && now - raw.monotonicSeconds > 2.0 &&
             state.value.activity != Activity.WALKING && state.value.activity != Activity.STILL) {
             // Quiet IMU alone cannot distinguish a parked car from constant-speed driving.
-            if (quietMotion(now) && raw.speedMps in 0.0..<0.5 && slowSpeedConfirmed() && !pressureVeto(now) &&
+            if (stationaryConfirmed && quietMotion(now) && raw.speedMps in 0.0..<0.5 &&
+                slowSpeedConfirmed() && !pressureVeto(now) &&
                 now - raw.monotonicSeconds <= config.predictionHorizonSeconds) {
                 val held = state.value.autonomousEstimate
                 if (held != null) {
@@ -788,6 +819,7 @@ class TrackerBloc(
             movingSince = null
         }
         if (state.value.activity == Activity.STILL && wakeSamples >= 3) {
+            stationaryConfirmed = false
             sensors.setStationary(false)
             mutableState.value = state.value.copy(activity = Activity.UNKNOWN)
         }
@@ -795,6 +827,7 @@ class TrackerBloc(
         if (stop.active && moving != null && sample.monotonicSeconds - moving >= 5.0 &&
             sample.monotonicSeconds - lastPreciseTime > 5.0) {
             stop = StopAnchor(config.maxGnssAccuracyMeters)
+            stationaryConfirmed = false
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
@@ -806,7 +839,14 @@ class TrackerBloc(
         parkHold = null
     }
 
+    private fun clearMotionClassification() {
+        stationaryConfirmed = false
+        movementConfirmed = false
+        confirmedMovementSpeedMps = null
+    }
+
     private fun activity(value: Activity) {
+        if (value == Activity.STILL && movementConfirmed) return
         if (value == Activity.STILL && pressureVeto(clock.monotonicSeconds())) {
             pendingStill = true
             return
@@ -825,6 +865,7 @@ class TrackerBloc(
             return
         }
         if (value != Activity.STILL) pendingStill = false
+        if (value != Activity.STILL) stationaryConfirmed = false
         if (value == state.value.activity) return
         if (value == Activity.STILL) {
             filter.stationary()?.let { estimate ->
@@ -896,15 +937,24 @@ class TrackerBloc(
         val active = session ?: return
         val now = clock.monotonicSeconds()
         val deviceTimeMs = clock.wallTimeMs()
-        val activeFlags = flags(now, estimate.source)
-        mutableState.value = state.value.copy(estimate = estimate, flags = activeFlags,
-            autonomousEstimate = if (estimate.source == LocationSource.cooperative)
-                state.value.autonomousEstimate else estimate)
-        if (!throttle.shouldRecord(estimate)) return
         val currentRaw = raw?.takeIf {
             val age = now - it.monotonicSeconds
             age.isFinite() && age > -2.0 && age <= MAX_POSITION_FIX_AGE_SECONDS
         }
+        val movingSpeed = confirmedMovementSpeedMps?.takeIf {
+            movementConfirmed && currentRaw != null && currentRaw.source != LocationSource.network
+        }
+        val recordSpeed = when {
+            stationaryConfirmed -> 0.0
+            movingSpeed != null -> movingSpeed
+            else -> estimate.speedMps.takeIf { it > 0.0 }
+        }
+        val estimateForRecord = recordSpeed?.let { estimate.copy(speedMps = it) } ?: estimate
+        val activeFlags = flags(now, estimate.source)
+        mutableState.value = state.value.copy(estimate = estimateForRecord, flags = activeFlags,
+            autonomousEstimate = if (estimate.source == LocationSource.cooperative)
+                state.value.autonomousEstimate else estimateForRecord)
+        if (!throttle.shouldRecord(estimateForRecord)) return
         val pointFlags = activeFlags.toMutableSet()
         if (raw != null && currentRaw == null) pointFlags += "rawFixStale"
         val observedAtMs = currentRaw?.let { fix ->
@@ -918,7 +968,7 @@ class TrackerBloc(
                 fix.observedAtMs
             }
         } ?: deviceTimeMs
-        val matched = mapMatcher?.match(estimate) ?: estimate
+        val matched = mapMatcher?.match(estimateForRecord) ?: estimateForRecord
         require(listOf(matched.latitude, matched.longitude, matched.accuracyMeters, matched.speedMps,
             matched.bearingDegrees).all { it.isFinite() } && abs(matched.latitude) <= 90 &&
             abs(matched.longitude) <= 180 && matched.accuracyMeters > 0) { "Invalid map matching result" }
@@ -935,7 +985,13 @@ class TrackerBloc(
             rawAccuracyMeters = currentRaw?.accuracyMeters,
             smoothedLatitude = matched.latitude, smoothedLongitude = matched.longitude,
             smoothedAccuracyMeters = matched.accuracyMeters,
-            speedMps = matched.speedMps.takeUnless { matched.source == LocationSource.network },
+            speedMps = when {
+                stationaryConfirmed -> 0.0
+                movingSpeed != null -> movingSpeed
+                matched.source == LocationSource.network -> null
+                matched.speedMps > 0.0 -> matched.speedMps
+                else -> null
+            },
             bearingDegrees = matched.bearingDegrees.takeUnless { matched.source == LocationSource.network },
             deviceTimeMs = deviceTimeMs,
             observedAtMs = observedAtMs,
@@ -953,8 +1009,8 @@ class TrackerBloc(
             stationaryTrackMeters = stats.stationaryTrackMeters + phantomDistance,
         ))
         lastStatisticsPoint = point
-        throttle.recorded(estimate)
-        lastRecorded = estimate
+        throttle.recorded(matched)
+        lastRecorded = matched
         mutableState.value = state.value.copy(queuedPoints = state.value.queuedPoints + 1)
     }
 

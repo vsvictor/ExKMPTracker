@@ -23,10 +23,13 @@ internal class ParkedMotion {
 
     private val samples = ArrayDeque<Sample>()
     private var departureSamples = 0
+    var confirmedTravelSpeedMps: Double? = null
+        private set
 
     fun clear() {
         samples.clear()
         departureSamples = 0
+        confirmedTravelSpeedMps = null
     }
 
     fun hasSamples(): Boolean = samples.isNotEmpty()
@@ -39,6 +42,7 @@ internal class ParkedMotion {
 
     /** True when a precise fix has stayed in a non-travelling blob for the whole window. */
     fun observe(fix: LocationFix): Boolean {
+        confirmedTravelSpeedMps = null
         if (!fix.isPreciseFix()) return false
         val previous = samples.lastOrNull()
         if (previous != null && fix.monotonicSeconds < previous.time) clear()
@@ -48,20 +52,25 @@ internal class ParkedMotion {
         if (origin != null && distance(origin, candidate) > gate(fix.accuracyMeters)) {
             if (leaving(origin, candidate)) {
                 departureSamples++
-                if (departureSamples >= DEPARTURE_SAMPLES) clear()
             }
             samples.addLast(candidate)
-            val follow = consistentTravel() || realManeuver()
+            val travelSpeed = confirmedTravelSpeed()
             samples.removeLast()
-            if (follow || departureSamples >= DEPARTURE_SAMPLES) clear()
+            if (travelSpeed != null || departureSamples >= DEPARTURE_SAMPLES) {
+                val reportedSpeed = travelSpeed ?: fix.speedMps
+                clear()
+                confirmedTravelSpeedMps = reportedSpeed
+            }
             return false
         }
         departureSamples = 0
         samples.addLast(candidate)
         val newest = fix.monotonicSeconds
         while (samples.size > 1 && newest - samples.first().time > WINDOW_SECONDS) samples.removeFirst()
-        if (consistentTravel() || realManeuver()) {
+        val travelSpeed = confirmedTravelSpeed()
+        if (travelSpeed != null) {
             clear()
+            confirmedTravelSpeedMps = travelSpeed
             return false
         }
         val oldest = samples.first()
@@ -80,7 +89,19 @@ internal class ParkedMotion {
         if (samples.size < 2) return false
         val net = distance(samples.first(), samples.last())
         val path = pathLength()
-        return net >= TRAVEL_NET_METERS && path > 0.0 && net / path > TRAVEL_RATIO
+        val minimumTravel = max(TRAVEL_NET_METERS,
+            2.0 * max(samples.first().accuracy, samples.last().accuracy) + ACCURACY_MARGIN_METERS)
+        return net >= minimumTravel && path > 0.0 && net / path > TRAVEL_RATIO
+    }
+
+    private fun confirmedTravelSpeed(): Double? {
+        val first = samples.firstOrNull() ?: return null
+        val last = samples.lastOrNull() ?: return null
+        val duration = last.time - first.time
+        if (duration <= 0.0) return null
+        if (consistentTravel()) return distance(first, last) / duration
+        if (realManeuver()) return pathLength() / duration
+        return null
     }
 
     /**
@@ -135,6 +156,7 @@ internal class ParkedMotion {
         const val WINDOW_SECONDS = 15.0
         const val BLOB_METERS = 25.0
         const val TRAVEL_NET_METERS = 8.0
+        const val ACCURACY_MARGIN_METERS = 1.0
         const val TRAVEL_RATIO = 0.65
         const val MANEUVER_PATH_METERS = 12.0
         const val MANEUVER_SPEED_MPS = 1.0

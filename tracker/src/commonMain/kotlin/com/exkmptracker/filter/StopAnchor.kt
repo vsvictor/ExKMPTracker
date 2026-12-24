@@ -3,6 +3,8 @@ package com.exkmptracker.filter
 import com.exkmptracker.model.*
 import kotlin.math.*
 
+internal data class DepartureConfirmation(val speedMps: Double)
+
 internal class StopAnchor(
     private val maxDepartureAccuracyMeters: Double = 65.0,
 ) {
@@ -37,31 +39,31 @@ internal class StopAnchor(
      * zero, a sustained, accurate position cluster or consistent movement outside
      * the hold radius can release the anchor without trusting Doppler speed.
      */
-    fun shouldRelease(fix: LocationFix): Boolean {
-        val held = departureAnchor ?: return false
-        if (fix.source == LocationSource.network) return false
+    fun confirmDeparture(fix: LocationFix): DepartureConfirmation? {
+        val held = departureAnchor ?: return null
+        if (fix.source == LocationSource.network) return null
         if (!fix.accuracyMeters.isFinite() || fix.accuracyMeters <= 0.0 ||
             !fix.monotonicSeconds.isFinite()
         ) {
             resetDepartureEvidence()
-            return false
+            return null
         }
         val moved = distanceMeters(held.latitude, held.longitude, fix.latitude, fix.longitude)
         val outsideHold = moved > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracyMeters)
         if (!outsideHold) {
             resetDepartureEvidence()
-            return false
+            return null
         }
 
         if (fix.speedMps > RELEASE_SPEED_MPS) {
             slowDepartureCandidates.clear()
             departureSamples++
-            return departureSamples >= DEPARTURE_SAMPLES
+            return if (departureSamples >= DEPARTURE_SAMPLES) DepartureConfirmation(fix.speedMps) else null
         }
         departureSamples = 0
         if (fix.accuracyMeters > maxDepartureAccuracyMeters) {
             slowDepartureCandidates.clear()
-            return false
+            return null
         }
 
         val previous = slowDepartureCandidates.lastOrNull()
@@ -72,13 +74,13 @@ internal class StopAnchor(
                 fix.monotonicSeconds <= it
             } == true
         ) {
-            return false
+            return null
         }
         slowDepartureCandidates.add(fix)
         if (slowDepartureCandidates.size > MAX_CANDIDATES) {
             slowDepartureCandidates.removeAt(0)
         }
-        return hasCorroboratedSlowDeparture()
+        return corroboratedSlowDepartureSpeedMps()?.let(::DepartureConfirmation)
     }
 
     private fun resetDepartureEvidence() {
@@ -86,12 +88,12 @@ internal class StopAnchor(
         slowDepartureCandidates.clear()
     }
 
-    private fun hasCorroboratedSlowDeparture(): Boolean {
-        if (slowDepartureCandidates.size < MIN_SLOW_CANDIDATES) return false
+    private fun corroboratedSlowDepartureSpeedMps(): Double? {
+        if (slowDepartureCandidates.size < MIN_SLOW_CANDIDATES) return null
         val first = slowDepartureCandidates.first()
         val last = slowDepartureCandidates.last()
         val duration = last.monotonicSeconds - first.monotonicSeconds
-        if (duration < MIN_SLOW_DEPARTURE_SECONDS) return false
+        if (duration < MIN_SLOW_DEPARTURE_SECONDS) return null
 
         val maxAccuracy = slowDepartureCandidates.maxOf(LocationFix::accuracyMeters)
         val positions = slowDepartureCandidates
@@ -101,11 +103,18 @@ internal class StopAnchor(
         val netMeters = distanceMeters(first.latitude, first.longitude, last.latitude, last.longitude)
         val isConsistentMovement = netMeters >= max(MIN_PROGRESS_METERS, 1.5 * maxAccuracy) &&
             pathMeters > 0.0 && netMeters / pathMeters >= MIN_PROGRESS_RATIO
-        if (isConsistentMovement) return true
+        if (isConsistentMovement) return netMeters / duration
 
-        if (positions.size < MIN_STABLE_CANDIDATES || duration < MIN_STABLE_DEPARTURE_SECONDS) return false
+        if (pathMeters >= MIN_CURVED_PATH_METERS &&
+            pathMeters / duration >= MIN_CURVED_SPEED_MPS &&
+            !isOscillating(positions)
+        ) {
+            return pathMeters / duration
+        }
+
+        if (positions.size < MIN_STABLE_CANDIDATES || duration < MIN_STABLE_DEPARTURE_SECONDS) return null
         val clusterRadius = max(MIN_CLUSTER_RADIUS_METERS, 2.0 * maxAccuracy)
-        return positions.indices.all { firstIndex ->
+        val stable = positions.indices.all { firstIndex ->
             (firstIndex + 1 until positions.size).all { secondIndex ->
                 distanceMeters(
                     positions[firstIndex].latitude,
@@ -115,6 +124,37 @@ internal class StopAnchor(
                 ) <= clusterRadius
             }
         }
+        return if (stable) 0.0 else null
+    }
+
+    private fun isOscillating(positions: List<LocationFix>): Boolean {
+        var reversals = 0
+        var steps = 0
+        for (i in 2 until positions.size) {
+            val previousStep = distanceMeters(
+                positions[i - 2].latitude, positions[i - 2].longitude,
+                positions[i - 1].latitude, positions[i - 1].longitude,
+            )
+            val currentStep = distanceMeters(
+                positions[i - 1].latitude, positions[i - 1].longitude,
+                positions[i].latitude, positions[i].longitude,
+            )
+            if (previousStep < MIN_PROGRESS_STEP_METERS || currentStep < MIN_PROGRESS_STEP_METERS) continue
+            steps++
+            val turn = abs(wrapRadians(
+                bearing(positions[i - 2], positions[i - 1]) -
+                    bearing(positions[i - 1], positions[i]),
+            ))
+            if (turn > REVERSAL_RADIANS) reversals++
+        }
+        return steps >= 1 && reversals * 2 >= steps
+    }
+
+    private fun bearing(from: LocationFix, to: LocationFix): Double {
+        val north = (to.latitude - from.latitude) * RADIANS * EARTH_RADIUS_METERS
+        val east = wrapRadians((to.longitude - from.longitude) * RADIANS) *
+            EARTH_RADIUS_METERS * cos(from.latitude * RADIANS)
+        return atan2(east, north)
     }
 
     fun add(estimate: TrackEstimate, now: Double = estimate.monotonicSeconds) {
@@ -169,6 +209,10 @@ internal class StopAnchor(
         const val MIN_STABLE_DEPARTURE_SECONDS = 15.0
         const val MIN_PROGRESS_METERS = 25.0
         const val MIN_PROGRESS_RATIO = 0.75
+        const val MIN_CURVED_PATH_METERS = 30.0
+        const val MIN_CURVED_SPEED_MPS = 1.0
+        const val MIN_PROGRESS_STEP_METERS = 1.0
+        const val REVERSAL_RADIANS = 2.0943951023931953
         const val MIN_CLUSTER_RADIUS_METERS = 30.0
         const val ACCURACY_GROWTH_CAP_METERS = 15.0
         const val TRANSITION_SPEED_MPS = 0.2
