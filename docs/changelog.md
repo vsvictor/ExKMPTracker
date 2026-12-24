@@ -2,6 +2,11 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.23
+
+- Position-derived travel now requires multiple accuracy-supported progress
+  steps, so one accepted GPS displacement cannot trigger a movement speed.
+
 ## 1.1.22
 
 - Confirmed coordinate-derived travel cannot be re-anchored as stationary by

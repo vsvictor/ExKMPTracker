@@ -1,4 +1,4 @@
-# ExKMPTracker 1.1.22
+# ExKMPTracker 1.1.23
 
 [Українська](README.uk.md)
 

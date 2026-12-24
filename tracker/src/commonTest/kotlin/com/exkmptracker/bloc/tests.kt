@@ -524,9 +524,8 @@ class TrackerBlocTests {
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00022, 30.0, 8.0, 4000, 4.0,
             LocationSource.gps, 2.0, 0.0)))
         runCurrent()
-        assertEquals(Activity.UNKNOWN, f.bloc.state.value.activity)
-        assertEquals(LocationSource.gps, f.bloc.state.value.estimate?.source)
-        assertTrue(assertNotNull(f.bloc.state.value.estimate).speedMps > 0.0)
+        assertEquals(Activity.STILL, f.bloc.state.value.activity)
+        assertEquals(LocationSource.stationary, f.bloc.state.value.estimate?.source)
         f.clock.now = 5.0
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.00033, 30.0, 8.0, 5000, 5.0,
             LocationSource.gps, 2.0, 0.0)))

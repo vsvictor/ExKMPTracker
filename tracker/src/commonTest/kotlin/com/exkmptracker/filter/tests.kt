@@ -558,8 +558,16 @@ class ParkedMotionTests {
     @Test fun confirmedTravelExposesPositionDerivedSpeed() {
         val moving = ParkedMotion()
         assertFalse(moving.observe(fix(1.0, speed = 0.0)))
-        assertFalse(moving.observe(fix(9.0, lat = 50.0001, speed = 0.0)))
+        assertFalse(moving.observe(fix(5.0, lat = 50.00006, speed = 0.0)))
+        assertFalse(moving.observe(fix(9.0, lat = 50.00012, speed = 0.0)))
         assertTrue(assertNotNull(moving.confirmedTravelSpeedMps) > 0.0)
+    }
+
+    @Test fun oneAcceptedPositionJumpCannotConfirmTravel() {
+        val parked = ParkedMotion()
+        assertFalse(parked.observe(fix(1.0, lat = 50.0, speed = 0.0)))
+        assertFalse(parked.observe(fix(2.0, lat = 50.00012, speed = 0.0)))
+        assertNull(parked.confirmedTravelSpeedMps)
     }
 
     @Test fun reversingDopplerPinsAndACurveDoesNot() {

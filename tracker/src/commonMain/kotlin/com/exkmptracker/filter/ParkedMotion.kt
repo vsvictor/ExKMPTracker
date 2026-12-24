@@ -91,7 +91,8 @@ internal class ParkedMotion {
         val path = pathLength()
         val minimumTravel = max(TRAVEL_NET_METERS,
             2.0 * max(samples.first().accuracy, samples.last().accuracy) + ACCURACY_MARGIN_METERS)
-        return net >= minimumTravel && path > 0.0 && net / path > TRAVEL_RATIO
+        return hasMultipleProgressSteps() && net >= minimumTravel &&
+            path > 0.0 && net / path > TRAVEL_RATIO
     }
 
     private fun confirmedTravelSpeed(): Double? {
@@ -109,11 +110,20 @@ internal class ParkedMotion {
      * Oscillation is excluded: its path is long only because it reverses.
      */
     private fun realManeuver(): Boolean {
-        if (samples.size < 2 || oscillating()) return false
+        if (samples.size < 2 || !hasMultipleProgressSteps() || oscillating()) return false
         val dt = samples.last().time - samples.first().time
         if (dt < 1.0) return false
         val path = pathLength()
         return path >= MANEUVER_PATH_METERS && path / dt >= MANEUVER_SPEED_MPS
+    }
+
+    private fun hasMultipleProgressSteps(): Boolean {
+        var progressSteps = 0
+        for ((from, to) in samples.zipWithNext()) {
+            val minimumStep = max(STEP_METERS, 0.5 * max(from.accuracy, to.accuracy))
+            if (distance(from, to) >= minimumStep) progressSteps++
+        }
+        return progressSteps >= MIN_PROGRESS_STEPS
     }
 
     private fun oscillating(): Boolean {
@@ -161,6 +171,7 @@ internal class ParkedMotion {
         const val MANEUVER_PATH_METERS = 12.0
         const val MANEUVER_SPEED_MPS = 1.0
         const val STEP_METERS = 1.0
+        const val MIN_PROGRESS_STEPS = 2
         const val REVERSAL_RADIANS = 2.0943951023931953
         const val DRIVING_SPEED_MPS = 3.0
         const val RELEASE_SPEED_MPS = 1.0
