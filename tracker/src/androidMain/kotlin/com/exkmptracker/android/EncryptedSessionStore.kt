@@ -70,11 +70,16 @@ class EncryptedSessionStore(context: Context) : SessionStore {
         }
     }
 
-    private companion object {
+    internal companion object {
         const val VERSION: Byte = 1
         const val NONCE_SIZE = 12
         const val HEADER_SIZE = 1 + NONCE_SIZE
         val AAD = "com.exkmptracker.session.v1".encodeToByteArray()
+
+        fun hasPersistedSession(context: Context): Boolean {
+            val path = File(context.noBackupFilesDir, "tracker-session-v1.bin").path
+            return File(path).isFile || File("$path.bak").isFile
+        }
     }
 }
 

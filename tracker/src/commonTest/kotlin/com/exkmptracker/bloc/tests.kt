@@ -603,6 +603,31 @@ class TrackerBlocTests {
         assertEquals(before, f.queue.size(session.identity))
     }
 
+    @Test fun unverifiedFastSpeedAndPositionJitterDoNotAccumulateRouteDistance() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(
+            recordIntervalSeconds = 1.0,
+            recordDistanceMeters = 1.0,
+            recordBearingDegrees = 1.0,
+        ))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        for (second in 1..16) {
+            f.clock.now = second.toDouble()
+            val offsetMeters = if (second % 2 == 0) 4.0 else -4.0
+            f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+                50.0 + offsetMeters / 111_320.0, 30.0, 5.0, second * 1_000L,
+                second.toDouble(), LocationSource.gps, 15.0, 0.0, speedAccuracyMps = 6.0,
+            )))
+            runCurrent()
+        }
+
+        val points = f.queue.peek(session.identity, 100)
+        assertTrue(points.isNotEmpty())
+        assertTrue(f.bloc.state.value.statistics.trackMeters < 20.0)
+        assertTrue(points.all { it.rawLatitude != null && it.rawLongitude != null })
+        assertTrue(points.any { "motionUnconfirmed" in it.flags })
+        assertEquals(LocationSource.stationary, f.bloc.state.value.estimate?.source)
+    }
+
     @Test fun straightCreepKeepsTheFilterPosition() = runTest {
         val f = Fixture(backgroundScope)
         f.bloc.dispatch(TrackerEvent.Start(session))
@@ -610,7 +635,8 @@ class TrackerBlocTests {
             f.clock.now = 1.0 + second
             val lat = 50.0 + second * 1.5 / 111_320.0
             f.bloc.dispatch(TrackerEvent.Position(LocationFix(lat, 30.0, 5.0,
-                (f.clock.now * 1000).toLong(), f.clock.now, LocationSource.gps, 1.5, 0.0)))
+                (f.clock.now * 1000).toLong(), f.clock.now, LocationSource.gps, 1.5, 0.0,
+                speedAccuracyMps = 0.1)))
             runCurrent()
         }
         val estimated = assertNotNull(f.bloc.state.value.estimate)
@@ -622,13 +648,16 @@ class TrackerBlocTests {
         val f = Fixture(backgroundScope)
         f.bloc.dispatch(TrackerEvent.Start(session))
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
-            LocationSource.gps, 20.0, 0.0)))
+            LocationSource.gps, 20.0, 0.0, speedAccuracyMps = 0.1)))
         runCurrent()
         repeat(10) { i ->
             f.clock.now = 1.0 + i / 10.0
             f.bloc.dispatch(TrackerEvent.Motion(MotionSample(f.clock.now, 0.0, 0.0, 0.01)))
             runCurrent()
         }
+        f.clock.now = 3.5
+        f.bloc.dispatch(TrackerEvent.Motion(MotionSample(3.5, 0.0, 0.0, 0.01)))
+        runCurrent()
         f.clock.now = 4.0
         f.bloc.dispatch(TrackerEvent.Tick)
         runCurrent()
@@ -640,11 +669,35 @@ class TrackerBlocTests {
         val f = Fixture(backgroundScope)
         f.bloc.dispatch(TrackerEvent.Start(session))
         f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
-            LocationSource.gps, 20.0, 0.0)))
+            LocationSource.gps, 20.0, 0.0, speedAccuracyMps = 0.1)))
         f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
         runCurrent()
         assertEquals(Activity.UNKNOWN, f.bloc.state.value.activity)
         assertEquals(20.0, assertNotNull(f.bloc.state.value.estimate).speedMps, 1e-8)
+    }
+
+    @Test fun inaccurateHighSpeedDoesNotVetoStationaryActivity() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
+            LocationSource.gps, 15.0, 0.0, speedAccuracyMps = 6.0)))
+        f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+        assertEquals(Activity.STILL, f.bloc.state.value.activity)
+    }
+
+    @Test fun missingImuDoesNotPublishDeadReckoningTrackPoints() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
+            LocationSource.gps, 12.0, 0.0, speedAccuracyMps = 0.1)))
+        runCurrent()
+        f.clock.now = 4.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertEquals(LocationSource.gps, f.bloc.state.value.estimate?.source)
+        assertEquals(1, f.transport.batches.flatten().size)
+        assertTrue(f.transport.batches.flatten().none { it.source == LocationSource.deadReckoning })
     }
 
     @Test fun gentleDrivingTurnCannotBeLearnedAsGyroBias() = runTest {
@@ -683,6 +736,44 @@ class TrackerBlocTests {
         runCurrent()
         assertEquals(0, f.queue.size(session.identity))
         assertNull(f.bloc.state.value.error)
+    }
+
+    @Test fun reportsLocationGapAfterTwoMinutesAndClearsOnAcceptedFix() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+
+        f.clock.now = 121.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertTrue(f.bloc.state.value.locationStale)
+
+        f.fix()
+        runCurrent()
+        assertFalse(f.bloc.state.value.locationStale)
+        assertEquals(121_000L, f.bloc.state.value.lastFixTimeMs)
+    }
+
+    @Test fun reportsQueuedUploadStallAfterTwoMinutes() = runTest {
+        val f = Fixture(backgroundScope)
+        val never = CompletableDeferred<Unit>()
+        f.transport.beforeResponse = { never.await() }
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        assertEquals(1, f.queue.size(session.identity))
+
+        f.clock.now = 121.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertTrue(f.bloc.state.value.uploadStalled)
+
+        never.complete(Unit)
+        runCurrent()
+        f.clock.now = 122.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertFalse(f.bloc.state.value.uploadStalled)
     }
 
     @Test fun ageAtFutureBoundaryIsRejected() = runTest {

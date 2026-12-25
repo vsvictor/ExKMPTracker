@@ -65,6 +65,7 @@ class TrackerForegroundService : Service() {
     private var serviceStarts = 0L
     private var serviceRestarts = 0L
     private var restartRecorded = false
+    private var lastHealthState: Pair<Boolean, Boolean>? = null
     val trackingState: StateFlow<TrackerState> = _trackingState.asStateFlow()
 
     inner class TrackerBinder : Binder() {
@@ -82,6 +83,7 @@ class TrackerForegroundService : Service() {
             lifecycleMutex.withLock {
                 stopping = true
                 allowStickyRestore = false
+                disableRestoreGate()
                 stateJob?.cancel()
                 stateJob = null
                 try {
@@ -133,6 +135,7 @@ class TrackerForegroundService : Service() {
             if (!stopping) {
                 stopping = true
                 allowStickyRestore = false
+                disableRestoreGate()
                 stateJob?.cancel()
                 stateJob = null
                 _trackingState.value = TrackerState()
@@ -154,18 +157,20 @@ class TrackerForegroundService : Service() {
             }
             return START_NOT_STICKY
         }
+        val restoreRequested = intent == null || intent.action == ACTION_RESTORE
         if (stopping || (intent == null && !allowStickyRestore)) return START_NOT_STICKY
-        if (intent == null && (application as? AndroidTrackerProvider)?.allowsStickyRestore(this) != true) {
+        if (intent != null && intent.action !in setOf(ACTION_START, ACTION_RESTORE)) return START_NOT_STICKY
+        if (restoreRequested && !canRestoreConfirmedSession()) {
+            android.util.Log.w(LOG_TAG, "Skipped sticky tracker restore: session, host gate or permissions unavailable")
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (intent == null && !restartRecorded) {
+        if (restoreRequested && !restartRecorded) {
             restartRecorded = true
             serviceRestarts++
             serviceStats.edit().putLong("restarts", serviceRestarts).apply()
             _trackingState.value = _trackingState.value.copy(serviceStarts = serviceStarts, serviceRestarts = serviceRestarts)
         }
-        if (intent != null && intent.action != ACTION_START) return START_NOT_STICKY
         try {
             promoteToForeground()
         } catch (error: Exception) {
@@ -207,6 +212,9 @@ class TrackerForegroundService : Service() {
                     } }
                 }
             }
+            ACTION_RESTORE -> serviceScope.launch { lifecycleMutex.withLock {
+                if (!stopping && allowStickyRestore) restoreRuntime()
+            } }
             null -> if (intent == null) {
                 serviceScope.launch { lifecycleMutex.withLock {
                     if (!stopping && allowStickyRestore) restoreRuntime()
@@ -308,6 +316,7 @@ class TrackerForegroundService : Service() {
                     if (state.sections.stage1) state.autonomousEstimate else null)
                 _trackingState.value = state.copy(serviceStarts = serviceStarts, serviceRestarts = serviceRestarts)
                 activeRuntime.setStationary(state.activity == TrackerActivity.STILL)
+                updateHealthNotification(state)
             }
         }
     }
@@ -315,6 +324,7 @@ class TrackerForegroundService : Service() {
     private suspend fun stopExplicitly() {
         val active = runtime
         var failure: String? = null
+        disableRestoreGate()
         try {
             (active?.sessions ?: EncryptedSessionStore(this)).clear()
         } catch (error: Exception) {
@@ -325,6 +335,7 @@ class TrackerForegroundService : Service() {
             runtime = null
             currentSession = null
             _trackingState.value = TrackerState(error = failure)
+            clearHealthNotification()
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } finally {
@@ -385,6 +396,61 @@ class TrackerForegroundService : Service() {
             setShowBadge(false)
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(
+                HEALTH_NOTIFICATION_CHANNEL,
+                getString(R.string.tracker_health_channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = getString(R.string.tracker_health_channel_description)
+                setShowBadge(true)
+            },
+        )
+    }
+
+    private fun updateHealthNotification(state: TrackerState) {
+        val health = state.locationStale to state.uploadStalled
+        if (health == lastHealthState) return
+        lastHealthState = health
+        val text = when (health) {
+            true to true -> getString(R.string.tracker_health_both_stale)
+            true to false -> getString(R.string.tracker_health_location_stale)
+            false to true -> getString(R.string.tracker_health_upload_stalled)
+            else -> null
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        if (text == null) {
+            manager.cancel(HEALTH_NOTIFICATION_ID)
+            return
+        }
+        val notification = NotificationCompat.Builder(this, HEALTH_NOTIFICATION_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle(getString(R.string.tracker_health_title))
+            .setContentText(text)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
+        manager.notify(HEALTH_NOTIFICATION_ID, notification)
+    }
+
+    private fun clearHealthNotification() {
+        lastHealthState = null
+        getSystemService(NotificationManager::class.java).cancel(HEALTH_NOTIFICATION_ID)
+    }
+
+    private fun canRestoreConfirmedSession(): Boolean =
+        (application as? AndroidTrackerProvider)?.allowsStickyRestore(this) == true &&
+            EncryptedSessionStore.hasPersistedSession(this) &&
+            AndroidTracker.canRestoreInBackground(this)
+
+    private fun disableRestoreGate() {
+        try {
+            TrackerRestoreGate.disable(this)
+        } catch (error: Exception) {
+            report("Unable to disable automatic tracker restoration", error)
+        }
     }
 
     private fun report(message: String, cause: Throwable? = null) {
@@ -395,8 +461,11 @@ class TrackerForegroundService : Service() {
     companion object {
         private const val LOG_TAG = "ExKMPTracker"
         private const val NOTIFICATION_CHANNEL = "exkmp_tracker_location"
+        private const val HEALTH_NOTIFICATION_CHANNEL = "exkmp_tracker_health"
         private const val NOTIFICATION_ID = 4318
+        private const val HEALTH_NOTIFICATION_ID = 4319
         private const val ACTION_START = "com.exkmptracker.action.START_CONFIRMED"
+        private const val ACTION_RESTORE = "com.exkmptracker.action.RESTORE_CONFIRMED"
         private const val ACTION_STOP = "com.exkmptracker.action.STOP"
         private const val EXTRA_SESSION = "com.exkmptracker.extra.SESSION"
 
@@ -407,6 +476,9 @@ class TrackerForegroundService : Service() {
 
         internal fun stopIntent(context: Context): Intent =
             Intent(context, TrackerForegroundService::class.java).setAction(ACTION_STOP)
+
+        internal fun restoreIntent(context: Context): Intent =
+            Intent(context, TrackerForegroundService::class.java).setAction(ACTION_RESTORE)
 
     }
 }
@@ -439,6 +511,13 @@ object AndroidTracker {
         ContextCompat.startForegroundService(activity, TrackerForegroundService.startIntent(activity, session))
     }
 
+    internal fun canRestoreInBackground(context: Context): Boolean =
+        hasLocationPermission(context) &&
+            (Build.VERSION.SDK_INT < 29 ||
+                hasPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)) &&
+            (Build.VERSION.SDK_INT < 33 ||
+                hasPermission(context, Manifest.permission.POST_NOTIFICATIONS))
+
     fun stop(activity: Activity) {
         check(isVisibleHost(activity)) { "Tracking can only be stopped from a visible Activity" }
         activity.startService(TrackerForegroundService.stopIntent(activity))
@@ -446,9 +525,13 @@ object AndroidTracker {
 
     suspend fun stopFromHost(context: Context) {
         try {
-            EncryptedSessionStore(context).clear()
+            TrackerRestoreGate.disable(context)
         } finally {
-            context.stopService(Intent(context, TrackerForegroundService::class.java))
+            try {
+                EncryptedSessionStore(context).clear()
+            } finally {
+                context.stopService(Intent(context, TrackerForegroundService::class.java))
+            }
         }
     }
 

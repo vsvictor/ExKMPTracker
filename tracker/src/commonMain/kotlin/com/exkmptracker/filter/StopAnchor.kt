@@ -55,7 +55,7 @@ internal class StopAnchor(
             return null
         }
 
-        if (fix.speedMps > RELEASE_SPEED_MPS) {
+        if (fix.speedMps > RELEASE_SPEED_MPS && fix.hasReliableSpeed()) {
             slowDepartureCandidates.clear()
             departureSamples++
             return if (departureSamples >= DEPARTURE_SAMPLES) DepartureConfirmation(fix.speedMps) else null

@@ -26,9 +26,12 @@ class FleetApplication : Application(), AndroidTrackerProvider {
 Logcat. The service will report an initialization error and stop if the host has not installed a
 provider.
 
-Start only from a visible, resumed host `Activity`, after obtaining permissions and receiving
-confirmation/authentication for the shift. Do not start it from a receiver, boot callback,
-worker, application startup, or background task. Android requires staged runtime permission
+Start a new tracking session only from a visible, resumed host `Activity`, after obtaining
+permissions and receiving confirmation/authentication for the shift. Do not start a new session
+from a worker, application startup, or background task. A separate, non-exported system receiver
+may restore only the encrypted session previously saved by an explicit host start; it never
+creates a session or starts tracking without that saved session and the host restore gate.
+Android requires staged runtime permission
 requests; in particular, request foreground location first, then request background location
 separately where required by the OS. Activity recognition and notification permissions should
 also be requested in context; activity recognition is optional and its denial disables transitions
@@ -77,7 +80,11 @@ AndroidTracker.bind(this, connection)
 ```
 
 The service persists a confirmed session before dispatching `Start` and returns `START_STICKY`
-for tracking. Only an OS sticky restart can restore that encrypted confirmed session. Explicit
+for tracking. After device boot or package replacement, a non-exported receiver may request
+restoration only when the host permits it, an encrypted confirmed session remains, and location,
+background-location, and notification permissions are still granted. The service checks these
+conditions again before restoring. This does not bypass Android force-stop, permission revocation,
+OEM power restrictions, or an expired server session. Explicit
 stop immediately disables callbacks and cancels collection and upload jobs. It returns
 `START_NOT_STICKY`, attempts to clear the persisted session, and stops the service even if deletion
 fails. Such a failure is exposed in the bound state and logged; leftover data does not start
@@ -91,12 +98,34 @@ suspending `stopTracking()` on logout/token expiry, even in the background. It w
 runtime shutdown. If no binder is available, `AndroidTracker.stopFromHost(context)` clears
 the encrypted session and stops the existing service without starting a new one.
 Override `AndroidTrackerProvider.allowsStickyRestore(context)` to return `false` when the host
-requires fresh authentication/registration after process death. Normal background collection
-continues, but an OS sticky restart will not restore that host's saved session.
+requires fresh authentication/registration after process death. The host should enable the
+persistent `TrackerRestoreGate` only after a confirmed shift starts and disable it before logout
+or explicit stop. Normal background collection continues when restoration is disabled, but system
+restart/boot restoration will not use that host's saved session.
 
 While a session is active, including `STILL`, the service holds a partial CPU wake lock with a
 60-second timeout renewed every 30 seconds. It releases the lock on teardown and failed startup.
 This increases battery usage and does not override Android Doze or OEM power restrictions.
+The bloc marks location as stale after 120 seconds without an accepted fix and marks uploads
+stalled after queued points make no progress for 120 seconds. The service posts a separate
+health notification; it clears when both signals recover or tracking stops. The SQLCipher FIFO
+queue remains encrypted and retries unacknowledged points after network failures or process
+restarts.
+
+## Device power settings
+
+The operating system and manufacturers can still suspend location work. Review these settings
+manually for the deployed device and Android/One UI/MIUI/HyperOS version; menu names vary:
+
+- **Samsung / One UI:** set TMS Driver to **Unrestricted** battery usage; remove it from
+  **Sleeping apps** and **Deep sleeping apps** (or add it to **Never auto sleeping apps**).
+  Keep location permission set to **Allow all the time** and notifications enabled.
+- **Xiaomi / MIUI / HyperOS:** enable **Autostart** for TMS Driver, set battery saver to
+  **No restrictions**, and allow background activity. If the device offers app locking in the
+  recent-apps screen, use it only if required by that model's vendor guidance.
+- On either device, disable system battery saver during a shift if it limits background location.
+  These settings improve availability but cannot guarantee service after force-stop, reboot
+  restrictions, or loss of location permission. The app does not change device settings itself.
 
 ## Platform behavior and limits
 

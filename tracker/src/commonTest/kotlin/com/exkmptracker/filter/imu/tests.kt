@@ -45,7 +45,7 @@ class ImuHistoryTests {
     @Test fun fiftyHzTurnFollowsAnalyticArcWithinFifteenCentimetres() {
         val filter = TrackingFilter()
         assertNotNull(filter.fix(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
-            LocationSource.gps, speedMps = 10.0, bearingDegrees = 0.0)))
+            LocationSource.gps, speedMps = 10.0, bearingDegrees = 0.0, speedAccuracyMps = 0.1)))
         repeat(500) { filter.observeMotion(1.0 + it * 0.02, 0.0, 0.1) }
         val result = assertNotNull(filter.predict(11.0, 0.0, 0.0))
         val radians = PI / 180

@@ -4,4 +4,10 @@
     <string name="tracker_notification_text">Location is being recorded for your confirmed shift.</string>
     <string name="tracker_notification_channel_name">Shift tracking</string>
     <string name="tracker_notification_channel_description">Persistent status for an explicitly started tracking shift.</string>
+    <string name="tracker_health_title">Tracking needs attention</string>
+    <string name="tracker_health_channel_name">Tracking health</string>
+    <string name="tracker_health_channel_description">Alerts when location fixes or server uploads stop progressing.</string>
+    <string name="tracker_health_location_stale">No accepted location fix for at least 2 minutes. Open TMS Driver and check location access.</string>
+    <string name="tracker_health_upload_stalled">Location points are queued and have not reached the server for at least 2 minutes. Check the network.</string>
+    <string name="tracker_health_both_stale">No location fix and queued points have not reached the server for at least 2 minutes. Open TMS Driver and check location access and network.</string>
 </resources>

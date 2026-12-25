@@ -32,17 +32,27 @@ class TrackingFilterTests {
 
     @Test fun slowSpeedIsIntegratedInsteadOfSnappedToZero() {
         val filter = TrackingFilter()
-        filter.fix(fix(speed = 0.2))
+        filter.fix(fix(speed = 0.2).copy(speedAccuracyMps = 0.1))
         val predicted = assertNotNull(filter.predict(2.0, 0.0, 0.0))
         assertTrue(predicted.speedMps > 0.1, "speed was ${predicted.speedMps}")
     }
 
     @Test fun courseUpdatesWhileWalking() {
         val filter = TrackingFilter()
-        filter.fix(fix(speed = 1.0, heading = 0.0).copy(bearingAccuracyDegrees = 1.0))
+        filter.fix(fix(speed = 1.0, heading = 0.0).copy(
+            speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0))
         val next = assertNotNull(filter.fix(fix(time = 2.0, lat = 50.000009, speed = 1.0, heading = 90.0)
-            .copy(bearingAccuracyDegrees = 1.0)))
+            .copy(speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
         assertTrue(next.bearingDegrees > 10.0, "bearing was ${next.bearingDegrees}")
+    }
+
+    @Test fun inaccurateDopplerDoesNotSeedOrPullTheVelocityEstimate() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(speed = 15.0).copy(speedAccuracyMps = 6.0)))
+        assertEquals(0.0, first.speedMps, 1e-8)
+        val next = assertNotNull(filter.fix(fix(time = 2.0, lat = 50.00001, speed = 15.0)
+            .copy(speedAccuracyMps = 6.0)))
+        assertTrue(next.speedMps < 3.0, "unreliable Doppler speed was ${next.speedMps}")
     }
 
     @Test fun threeAgreeingOutliersReplaceABiasedLock() {
@@ -232,6 +242,15 @@ class TrackingFilterTests {
             speedAccuracyMps = -10.0, bearingAccuracyDegrees = -1.0)))
     }
 
+    @Test fun speedIsReliableOnlyWithFiniteBoundedAccuracy() {
+        val measured = fix(speed = 12.0).copy(speedAccuracyMps = 0.5)
+        assertTrue(measured.hasReliableSpeed())
+        assertFalse(measured.copy(speedAccuracyMps = 1.01).hasReliableSpeed())
+        assertFalse(measured.copy(speedAccuracyMps = null).hasReliableSpeed())
+        assertFalse(measured.copy(speedAccuracyMps = Double.NaN).hasReliableSpeed())
+        assertTrue(fix(speed = 0.0).hasReliableSpeed())
+    }
+
     @Test fun josephUpdatesRemainFiniteUnderRepeatedUpdates() {
         val filter = TrackingFilter()
         for (t in 1..300) {
@@ -404,10 +423,19 @@ class StopAnchorTests {
         assertNull(stop.confirmDeparture(fix(speed = 1.001)))
         assertNull(stop.confirmDeparture(fix(lat = 50.001)))
         assertNull(stop.confirmDeparture(fix(lat = 51.0, speed = 20.0, source = LocationSource.network)))
-        assertNull(stop.confirmDeparture(fix(lat = 50.0003, speed = 1.5)))
+        assertNull(stop.confirmDeparture(fix(lat = 50.0003, speed = 1.5).copy(speedAccuracyMps = 0.1)))
         assertEquals(1.5, assertNotNull(
-            stop.confirmDeparture(fix(time = 3.0, lat = 50.0005, speed = 1.5)),
+            stop.confirmDeparture(fix(time = 3.0, lat = 50.0005, speed = 1.5)
+                .copy(speedAccuracyMps = 0.1)),
         ).speedMps)
+    }
+
+    @Test fun unreliableFastSpeedCannotReleaseAStationaryAnchor() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        val spike = fix(lat = 50.0005, speed = 20.0).copy(speedAccuracyMps = 8.0)
+        assertNull(stop.confirmDeparture(spike))
+        assertNull(stop.confirmDeparture(spike.copy(monotonicSeconds = 3.0, observedAtMs = 3_000)))
     }
 
     @Test fun zeroSpeedMovementReleasesAfterConsistentDisplacedFixes() {
@@ -528,9 +556,11 @@ class StopAnchorTests {
         val stop = StopAnchor()
         stop.begin(estimate())
         stop.add(estimate().copy(latitude = 50.0003, accuracyMeters = 5.0, monotonicSeconds = 2.0))
-        assertNull(stop.confirmDeparture(fix(time = 3.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)))
+        assertNull(stop.confirmDeparture(fix(time = 3.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)
+            .copy(speedAccuracyMps = 0.1)))
         assertEquals(1.5, assertNotNull(
-            stop.confirmDeparture(fix(time = 4.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)),
+            stop.confirmDeparture(fix(time = 4.0, lat = 50.0003, accuracy = 5.0, speed = 1.5)
+                .copy(speedAccuracyMps = 0.1)),
         ).speedMps)
     }
 }
@@ -582,6 +612,24 @@ class ParkedMotionTests {
         assertFalse(turn.observe(fix(12.0, lat = 50.00008, lon = 30.00008, speed = 2.0)))
         assertFalse(turn.pinned())
         assertFalse(turn.observe(fix(20.0, lat = 50.00002, lon = 30.00012, speed = 2.0)))
+    }
+
+    @Test fun inaccurateHighSpeedDoesNotBypassStationaryBlobDetection() {
+        val parked = ParkedMotion()
+        for (second in 1..16) {
+            val offsetMeters = if (second % 2 == 0) 4.0 else -4.0
+            val fix = LocationFix(50.0 + offsetMeters / 111_320.0, 30.0, 5.0,
+                second * 1_000L, second.toDouble(), LocationSource.gps, 15.0, 0.0,
+                speedAccuracyMps = 6.0)
+            assertEquals(second == 16, parked.observe(fix))
+        }
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun accurateDrivingSpeedDoesNotEnterTheParkedWindow() {
+        val moving = ParkedMotion()
+        assertFalse(moving.observe(fix(1.0, speed = 15.0).copy(speedAccuracyMps = 0.2)))
+        assertFalse(moving.hasSamples())
     }
 }
 

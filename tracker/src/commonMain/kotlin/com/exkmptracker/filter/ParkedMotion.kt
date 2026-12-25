@@ -8,7 +8,7 @@ import kotlin.math.max
 
 /**
  * Separates parked GNSS noise from slow travel.
- * An oscillating blob pins the published coordinate at the window origin.
+ * An unconfirmed position cloud pins the published coordinate at the window origin.
  * A straight or curving ground track is left to the filter, so real motion
  * keeps its accuracy. The filter itself is always updated by the bloc.
  */
@@ -18,6 +18,7 @@ internal class ParkedMotion {
         val latitude: Double,
         val longitude: Double,
         val speed: Double,
+        val reliableSpeed: Boolean,
         val accuracy: Double,
     )
 
@@ -34,11 +35,15 @@ internal class ParkedMotion {
 
     fun hasSamples(): Boolean = samples.isNotEmpty()
 
-    /**
-     * True once the open window is reversing on itself.
-     * The bloc then republishes the coordinate captured at the first sample.
-     */
-    fun pinned(): Boolean = oscillating() && contained()
+    /** Hold a compact, unconfirmed position cloud at its origin until travel is established. */
+    fun pinned(): Boolean {
+        if (!contained()) return false
+        if (oscillating()) return true
+        val first = samples.firstOrNull() ?: return false
+        val last = samples.last()
+        if (samples.size < MIN_PIN_SAMPLES || last.time - first.time < MIN_PIN_SECONDS) return false
+        return !consistentTravel() && !realManeuver()
+    }
 
     /** True when a precise fix has stayed in a non-travelling blob for the whole window. */
     fun observe(fix: LocationFix): Boolean {
@@ -46,9 +51,11 @@ internal class ParkedMotion {
         if (!fix.isPreciseFix()) return false
         val previous = samples.lastOrNull()
         if (previous != null && fix.monotonicSeconds < previous.time) clear()
-        if (samples.isEmpty() && fix.speedMps >= DRIVING_SPEED_MPS) return false
+        val reliableDrivingSpeed = fix.speedMps >= DRIVING_SPEED_MPS && fix.hasReliableSpeed()
+        if (samples.isEmpty() && reliableDrivingSpeed) return false
         val origin = samples.firstOrNull()
-        val candidate = Sample(fix.monotonicSeconds, fix.latitude, fix.longitude, fix.speedMps, fix.accuracyMeters)
+        val candidate = Sample(fix.monotonicSeconds, fix.latitude, fix.longitude, fix.speedMps,
+            fix.hasReliableSpeed(), fix.accuracyMeters)
         if (origin != null && distance(origin, candidate) > gate(fix.accuracyMeters)) {
             if (leaving(origin, candidate)) {
                 departureSamples++
@@ -79,9 +86,27 @@ internal class ParkedMotion {
     }
 
     private fun contained(): Boolean {
-        val oldest = samples.firstOrNull() ?: return false
-        val gate = gate(samples.last().accuracy)
-        return samples.all { distance(oldest, it) <= gate }
+        val origin = samples.firstOrNull() ?: return false
+        val north = samples.map { (it.latitude - origin.latitude) * RADIANS * EARTH_RADIUS_METERS }
+        val longitudeScale = max(1e-6, cos(origin.latitude * RADIANS))
+        val east = samples.map {
+            wrapRadians((it.longitude - origin.longitude) * RADIANS) * EARTH_RADIUS_METERS * longitudeScale
+        }
+        val centerLatitude = origin.latitude + median(north) / (RADIANS * EARTH_RADIUS_METERS)
+        val centerLongitude = origin.longitude +
+            median(east) / (RADIANS * EARTH_RADIUS_METERS * longitudeScale)
+        val radius = max(BLOB_METERS, 1.5 * median(samples.map { it.accuracy }))
+        val inliers = samples.count {
+            distanceMeters(centerLatitude, centerLongitude, it.latitude, it.longitude) <= radius
+        }
+        return inliers * 5 >= samples.size * 4
+    }
+
+    private fun median(values: List<Double>): Double {
+        val sorted = values.sorted()
+        val middle = sorted.size / 2
+        return if (sorted.size % 2 == 0) (sorted[middle - 1] + sorted[middle]) / 2.0
+        else sorted[middle]
     }
 
     /** Net movement in one direction. A parked cloud does not do this. */
@@ -119,9 +144,13 @@ internal class ParkedMotion {
 
     private fun hasMultipleProgressSteps(): Boolean {
         var progressSteps = 0
-        for ((from, to) in samples.zipWithNext()) {
-            val minimumStep = max(STEP_METERS, 0.5 * max(from.accuracy, to.accuracy))
-            if (distance(from, to) >= minimumStep) progressSteps++
+        var anchor = samples.firstOrNull() ?: return false
+        for (sample in samples.drop(1)) {
+            val minimumStep = max(STEP_METERS, 0.5 * max(anchor.accuracy, sample.accuracy))
+            if (distance(anchor, sample) >= minimumStep) {
+                progressSteps++
+                anchor = sample
+            }
         }
         return progressSteps >= MIN_PROGRESS_STEPS
     }
@@ -141,7 +170,7 @@ internal class ParkedMotion {
     }
 
     private fun leaving(origin: Sample, fix: Sample) =
-        fix.speed > RELEASE_SPEED_MPS &&
+        fix.reliableSpeed && fix.speed > RELEASE_SPEED_MPS &&
             distance(origin, fix) > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracy)
 
     private fun pathLength(): Double {
@@ -172,6 +201,8 @@ internal class ParkedMotion {
         const val MANEUVER_SPEED_MPS = 1.0
         const val STEP_METERS = 1.0
         const val MIN_PROGRESS_STEPS = 2
+        const val MIN_PIN_SAMPLES = 3
+        const val MIN_PIN_SECONDS = 8.0
         const val REVERSAL_RADIANS = 2.0943951023931953
         const val DRIVING_SPEED_MPS = 3.0
         const val RELEASE_SPEED_MPS = 1.0

@@ -10,7 +10,13 @@ internal fun LocationFix.isPreciseFix(): Boolean =
     source != LocationSource.network && accuracyMeters.isFinite() &&
         accuracyMeters <= PRECISE_FIX_ACCURACY_METERS
 
+internal fun LocationFix.hasReliableSpeed(maxAccuracyMps: Double = MAX_RELIABLE_SPEED_ACCURACY_MPS): Boolean =
+    speedMps.isFinite() && speedMps >= 0.0 &&
+        (speedMps == 0.0 && speedAccuracyMps == null ||
+            speedAccuracyMps?.let { it.isFinite() && it >= 0.0 && it <= maxAccuracyMps } == true)
+
 private const val PRECISE_FIX_ACCURACY_METERS = 25.0
+internal const val MAX_RELIABLE_SPEED_ACCURACY_MPS = 1.0
 
 /** At or above this C/N0 the provider radius is used as reported. */
 internal const val STRONG_CN0_DB_HZ = 32.0
@@ -129,7 +135,9 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
             clearRejectedCluster()
             update(0, east, variance)
             update(1, north, variance)
-            if (fix.source != LocationSource.network && fix.speedMps >= 0) update(2, fix.speedMps, speedVariance(fix))
+            if (fix.source != LocationSource.network && fix.hasReliableSpeed()) {
+                update(2, fix.speedMps, speedVariance(fix))
+            }
             if (fix.source != LocationSource.network && fix.bearingDegrees >= 0 && x[2] > MIN_COURSE_UPDATE_SPEED_MPS) {
                 update(3, fix.bearingDegrees * RADIANS, headingVariance(fix))
             }
@@ -366,7 +374,7 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
     private fun resetTo(fix: LocationFix, variance: Double) {
         originLatitude = fix.latitude
         originLongitude = fix.longitude
-        val hasDoppler = fix.source != LocationSource.network
+        val hasDoppler = fix.source != LocationSource.network && fix.hasReliableSpeed()
         x = doubleArrayOf(0.0, 0.0, if (hasDoppler) max(0.0, fix.speedMps) else 0.0,
             if (!hasDoppler || fix.bearingDegrees < 0) 0.0 else wrapRadians(fix.bearingDegrees * RADIANS))
         p = Array(4) { DoubleArray(4) }

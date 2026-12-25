@@ -2,6 +2,21 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.24
+
+- Doppler speed only influences the filter when its reported accuracy is
+  reliable. Compact, unconfirmed GNSS clouds stay anchored while their raw
+  fixes remain available and are marked `motionUnconfirmed`; accumulated
+  consistent progress still confirms slow travel.
+- Dead-reckoning points are no longer published without fresh acceleration and
+  yaw-rate samples.
+- Confirmed sessions can be restored after boot or package replacement only
+  through the host gate, an intact encrypted session, and valid background
+  tracking permissions. Explicit stops disable the persistent restore gate.
+- The tracker exposes two-minute location-gap and queued-upload-stall states;
+  Android shows a health notification. Unacknowledged encrypted FIFO points
+  continue to retry, and host UI can react to service disconnection.
+
 ## 1.1.23
 
 - Position-derived travel now requires multiple accuracy-supported progress

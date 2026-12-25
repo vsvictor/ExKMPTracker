@@ -11,6 +11,8 @@ import kotlin.math.*
 
 private const val MAX_POSITION_FIX_AGE_SECONDS = 10.0
 private const val RAW_OBSERVATION_TIME_SKEW_MS = 30_000.0
+private const val TRACKING_GAP_WARNING_SECONDS = 120.0
+private const val UPLOAD_STALL_WARNING_SECONDS = 120.0
 
 class TrackerBloc(
     scope: CoroutineScope,
@@ -78,6 +80,8 @@ class TrackerBloc(
     private val stationaryStatisticsMaxima = mutableMapOf<LocationSource, Double>()
     private var lastPreciseTime = Double.NEGATIVE_INFINITY
     private var lastFlush = Double.NEGATIVE_INFINITY
+    private var sessionStartedAt = Double.NEGATIVE_INFINITY
+    private var queuedSince: Double? = null
     private var flushJob: Job? = null
     private var motion: MotionSample? = null
     private var quietSamples = 0
@@ -534,6 +538,8 @@ class TrackerBloc(
         flushJob = null
         session = value
         lastFlush = Double.NEGATIVE_INFINITY
+        sessionStartedAt = clock.monotonicSeconds()
+        queuedSince = null
         if (old?.identity != value.identity) {
             filter = TrackingFilter(config)
             throttle = TrackThrottle(config)
@@ -561,7 +567,13 @@ class TrackerBloc(
         } else {
             mutableState.value = state.value.copy(running = true, identity = value.identity)
         }
-        mutableState.value = state.value.copy(queuedPoints = queue.size(value.identity))
+        val queued = queue.size(value.identity)
+        if (queued > 0) queuedSince = sessionStartedAt
+        mutableState.value = state.value.copy(
+            queuedPoints = queued,
+            locationStale = false,
+            uploadStalled = false,
+        )
         if (state.value.sections.stage2) startCooperative()
     }
 
@@ -585,7 +597,13 @@ class TrackerBloc(
                 abs(fix.latitude) <= 90 && abs(fix.longitude) <= 180 && fix.accuracyMeters > 0) { "Invalid raw position" }
             if (lastRaw?.let { fix.monotonicSeconds <= it.monotonicSeconds } == true) return
             lastRaw = fix
-            mutableState.value = state.value.copy(estimate = rawEstimate(fix), flags = emptySet(), rejection = null)
+            mutableState.value = state.value.copy(
+                estimate = rawEstimate(fix),
+                lastFixTimeMs = clock.wallTimeMs(),
+                locationStale = false,
+                flags = emptySet(),
+                rejection = null,
+            )
             return
         }
         if (!fix.isPreciseFix() && now - lastPreciseTime <= 10.0) {
@@ -612,7 +630,12 @@ class TrackerBloc(
             lastPreciseTime = fix.monotonicSeconds
             notePreciseMotion(fix)
         }
-        mutableState.value = state.value.copy(acceptedFixes = state.value.acceptedFixes + 1, rejection = null)
+        mutableState.value = state.value.copy(
+            acceptedFixes = state.value.acceptedFixes + 1,
+            lastFixTimeMs = clock.wallTimeMs(),
+            locationStale = false,
+            rejection = null,
+        )
         if (state.value.activity == Activity.WALKING && fix.speedMps > 0.7 && fix.bearingDegrees >= 0) {
             freshCompass(now)?.let { compassOffset = wrapRadians((fix.bearingDegrees - it) * RADIANS) / RADIANS }
         }
@@ -697,7 +720,11 @@ class TrackerBloc(
             stop.add(estimate, now)
             record(heldEstimate(now) ?: estimate, fix)
         } else {
-            record(pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate, fix)
+            record(
+                pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate,
+                fix,
+                if (pinned != null) setOf("motionUnconfirmed") else emptySet(),
+            )
         }
         if (pendingStill && !movementConfirmed) {
             pendingStill = false
@@ -748,15 +775,25 @@ class TrackerBloc(
             gnssMeanCn0DbHz = gnss?.meanCn0DbHz,
             gnssUsedCn0DbHz = gnss?.strongCn0DbHz,
         )
-        mutableState.value = state.value.copy(flags = flags(now, source), statistics = stats)
+        val lastFixAge = lastRaw?.let { now - it.monotonicSeconds } ?: (now - sessionStartedAt)
+        val pendingSince = queuedSince
+        mutableState.value = state.value.copy(
+            flags = flags(now, source),
+            statistics = stats,
+            locationStale = lastFixAge >= TRACKING_GAP_WARNING_SECONDS,
+            uploadStalled = pendingSince?.let { now - it >= UPLOAD_STALL_WARNING_SECONDS } ?: false,
+        )
     }
 
     private fun heldEstimate(now: Double) =
         stop.estimate(now, lastPreciseTime.takeIf { it.isFinite() && it > 0.0 })
 
     private suspend fun predict(now: Double) {
-        val controls = controls(now)
-        val estimate = filter.predict(now, controls.first, controls.second, state.value.activity == Activity.IN_VEHICLE)
+        val sample = motion?.takeIf { now - it.monotonicSeconds in 0.0..1.0 } ?: return
+        val acceleration = sample.longitudinalAcceleration ?: return
+        val yawRate = sample.yawRateRadians ?: return
+        val estimate = filter.predict(now, acceleration, yawRate - gyroBias,
+            state.value.activity == Activity.IN_VEHICLE)
         if (estimate == null) {
             val cooperative = freshCooperative(now)
             mutableState.value = state.value.copy(estimate = cooperative, autonomousEstimate = null,
@@ -859,6 +896,7 @@ class TrackerBloc(
         }
         if (value == Activity.STILL && lastRaw?.let {
                 it.source != LocationSource.network && it.speedMps > 1.0 &&
+                    it.hasReliableSpeed() &&
                     clock.monotonicSeconds() - it.monotonicSeconds <= 5.0
             } == true) {
             pendingStill = true
@@ -902,7 +940,7 @@ class TrackerBloc(
     }
 
     private fun notePreciseMotion(fix: LocationFix) {
-        if (fix.speedMps >= 0.5) {
+        if (fix.speedMps >= 0.5 && fix.hasReliableSpeed()) {
             sawPreciseMotion = true
             consecutiveSlowPreciseFixes = 0
         } else if (fix.speedMps >= 0.0) {
@@ -933,7 +971,7 @@ class TrackerBloc(
         }
     }
 
-    private suspend fun record(estimate: TrackEstimate, raw: LocationFix?) {
+    private suspend fun record(estimate: TrackEstimate, raw: LocationFix?, extraFlags: Set<String> = emptySet()) {
         val active = session ?: return
         val now = clock.monotonicSeconds()
         val deviceTimeMs = clock.wallTimeMs()
@@ -956,6 +994,7 @@ class TrackerBloc(
                 state.value.autonomousEstimate else estimateForRecord)
         if (!throttle.shouldRecord(estimateForRecord)) return
         val pointFlags = activeFlags.toMutableSet()
+        pointFlags.addAll(extraFlags)
         if (raw != null && currentRaw == null) pointFlags += "rawFixStale"
         val observedAtMs = currentRaw?.let { fix ->
             val ageSeconds = (now - fix.monotonicSeconds).coerceAtLeast(0.0)
@@ -1002,6 +1041,7 @@ class TrackerBloc(
         )
         require(point.id.matches(Regex("[0-9a-f]{32}"))) { "Point ID must be 16 secure random bytes in hex" }
         queue.append(active.identity, point)
+        if (state.value.queuedPoints == 0L) queuedSince = now
         val stats = state.value.statistics
         mutableState.value = state.value.copy(statistics = stats.copy(
             enqueuedPoints = stats.enqueuedPoints + 1,
@@ -1063,8 +1103,14 @@ class TrackerBloc(
             require(prefix.isNotEmpty()) { "Server did not accept the FIFO head" }
             queue.acknowledge(result.session.identity, prefix)
         }
+        val remaining = queue.size(result.session.identity)
+        queuedSince = when {
+            remaining == 0L -> null
+            result.batch.isNotEmpty() -> clock.monotonicSeconds()
+            else -> queuedSince
+        }
         mutableState.value = state.value.copy(
-            queuedPoints = queue.size(result.session.identity),
+            queuedPoints = remaining,
             lastUploadTimeMs = clock.wallTimeMs(), error = null,
         )
     }

@@ -4,4 +4,10 @@
     <string name="tracker_notification_text">Для підтвердженої зміни записується місцезнаходження.</string>
     <string name="tracker_notification_channel_name">Відстеження зміни</string>
     <string name="tracker_notification_channel_description">Постійний статус явно запущеного відстеження зміни.</string>
+    <string name="tracker_health_title">Потрібна увага до трекінгу</string>
+    <string name="tracker_health_channel_name">Стан трекінгу</string>
+    <string name="tracker_health_channel_description">Сповіщення про зупинку вимірювань позиції або надсилання на сервер.</string>
+    <string name="tracker_health_location_stale">Немає прийнятого вимірювання позиції щонайменше 2 хвилини. Відкрийте TMS Driver і перевірте доступ до місцезнаходження.</string>
+    <string name="tracker_health_upload_stalled">Точки залишаються в черзі й не надходять на сервер щонайменше 2 хвилини. Перевірте мережу.</string>
+    <string name="tracker_health_both_stale">Немає вимірювання позиції, а точки в черзі не надходять на сервер щонайменше 2 хвилини. Відкрийте TMS Driver і перевірте місцезнаходження та мережу.</string>
 </resources>
