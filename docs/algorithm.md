@@ -126,8 +126,10 @@ being mistaken for a stop when pressure data is available.
 ## Persistence and delivery
 
 Recording follows speed. The configured 25 m / 10° / 30 s gates apply at 8 m/s.
-At about 2 m/s and below they widen to 100 m / 30° / 120 s. At 20 m/s and above
-they tighten to 10 m / 6° / 12 s. A start from under 1 m/s to at least 2 m/s,
+For `gps` and `fused` at 0.5–3 m/s the distance gate is not wider than 40 m,
+the interval gate is not wider than 30 s, and the course gate is not wider than 30°.
+Below 0.5 m/s, 100 m / 30° / 120 s remains. At 8 m/s, 25 m / 10° / 30 s remains.
+From 20 m/s, 10 m / 6° / 12 s remains. A start from under 1 m/s to at least 2 m/s,
 a speed change of at least 5 m/s, a turn, a return from network/dead reckoning/
 stationary to GPS or fused, the first stationary point, and a 40 m accuracy
 worsening or a recovery to ≤ 25 m also record immediately. A step under 30 m

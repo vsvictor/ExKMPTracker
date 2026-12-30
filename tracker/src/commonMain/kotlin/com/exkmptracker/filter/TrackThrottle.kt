@@ -5,15 +5,17 @@ import com.exkmptracker.model.TrackEstimate
 import com.exkmptracker.model.TrackerConfig
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Records fewer points while the vehicle is slow and more while it is fast.
  *
  * [TrackerConfig.recordDistanceMeters], [TrackerConfig.recordBearingDegrees] and
  * [TrackerConfig.recordIntervalSeconds] are the gates at [REFERENCE_SPEED_MPS].
- * The scale is `reference / max(speed, 1 m/s)`, clamped to 0.4..4, so speeds of
- * 2 m/s and below share the sparsest schedule and speeds of 20 m/s and above share
- * the densest one. Each gate is then clamped to a physical range.
+ * The scale is `reference / max(speed, 1 m/s)`, clamped to 0.4..4. Speeds of
+ * 20 m/s and above share the densest schedule. Each gate is then clamped to a
+ * physical range. A gps or fused fix from 0.5 m/s through 3 m/s then keeps
+ * distance no wider than 40 m and the interval no wider than 30 s.
  */
 class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     private var previous: TrackEstimate? = null
@@ -31,7 +33,7 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
         if (stationary && displacedBeyondError(last, estimate)) return false
         if (departure(last, estimate) || speedStep(last, estimate)) return true
         if (unmatchedDrift(last, estimate)) return false
-        val gates = gates(estimate.speedMps)
+        val gates = gates(estimate.speedMps, estimate.source)
         val turned = estimate.speedMps >= turnSpeedFloor(estimate.speedMps) &&
             bearingDeltaDegrees(last.bearingDegrees, estimate.bearingDegrees) >= gates.bearingDegrees
         return distanceMeters(last.latitude, last.longitude, estimate.latitude, estimate.longitude) >=
@@ -48,9 +50,9 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     fun flushIntervalSeconds(speedMps: Double, stationary: Boolean): Double =
         if (stationary) config.stationaryIntervalSeconds else flushIntervalSeconds(speedMps)
 
-    private fun gates(speedMps: Double): Gates {
+    private fun gates(speedMps: Double, source: LocationSource): Gates {
         val factor = scale(speedMps)
-        return Gates(
+        val scaled = Gates(
             distanceMeters = (config.recordDistanceMeters * factor)
                 .coerceIn(MIN_DISTANCE_METERS, MAX_DISTANCE_METERS),
             bearingDegrees = (config.recordBearingDegrees * factor)
@@ -58,6 +60,18 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
             intervalSeconds = (config.recordIntervalSeconds * factor)
                 .coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
         )
+        if (!slowGnss(speedMps, source)) return scaled
+        return scaled.copy(
+            distanceMeters = scaled.distanceMeters.coerceIn(MIN_DISTANCE_METERS, SLOW_GNSS_DISTANCE_METERS),
+            bearingDegrees = min(scaled.bearingDegrees, MAX_BEARING_DEGREES),
+            intervalSeconds = scaled.intervalSeconds.coerceIn(MIN_INTERVAL_SECONDS, SLOW_GNSS_INTERVAL_SECONDS),
+        )
+    }
+
+    /** Gps and fused in 0.5..3 m/s. Below 0.5 m/s, and every other source, keep the wide scale. */
+    private fun slowGnss(speedMps: Double, source: LocationSource): Boolean {
+        val precise = source == LocationSource.gps || source == LocationSource.fused
+        return precise && speedMps.isFinite() && speedMps in SLOW_GNSS_MIN_MPS..SLOW_GNSS_MAX_MPS
     }
 
     private fun scale(speedMps: Double): Double {
@@ -108,7 +122,7 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
         val moved = distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude)
         if (moved >= PARK_JITTER_METERS) return false
         if (moved >= SLOW_TURN_METERS &&
-            bearingDeltaDegrees(last.bearingDegrees, next.bearingDegrees) >= gates(next.speedMps).bearingDegrees
+            bearingDeltaDegrees(last.bearingDegrees, next.bearingDegrees) >= gates(next.speedMps, next.source).bearingDegrees
         ) return false
         return true
     }
@@ -127,7 +141,7 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
         val dt = next.monotonicSeconds - last.monotonicSeconds
         if (moved < 1.0 || dt < 1.0) return false
         // A gap that already crosses the distance gate is missed travel, not noise.
-        if (moved >= gates(next.speedMps).distanceMeters) return false
+        if (moved >= gates(next.speedMps, next.source).distanceMeters) return false
         val reported = max(last.speedMps, next.speedMps)
         return reported >= 1.0 && moved / dt < reported * 0.25
     }
@@ -144,6 +158,10 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     private companion object {
         const val REFERENCE_SPEED_MPS = 8.0
         const val SLOW_SPEED_FLOOR_MPS = 1.0
+        const val SLOW_GNSS_MIN_MPS = 0.5
+        const val SLOW_GNSS_MAX_MPS = 3.0
+        const val SLOW_GNSS_DISTANCE_METERS = 40.0
+        const val SLOW_GNSS_INTERVAL_SECONDS = 30.0
         const val MIN_SCALE = 0.4
         const val MAX_SCALE = 4.0
         const val MIN_DISTANCE_METERS = 8.0

@@ -424,6 +424,8 @@ class TrackThrottleTests {
         accuracy: Double = 5.0, source: LocationSource = LocationSource.gps,
     ) = TrackEstimate(lat, 30.0, accuracy, speed, heading, time, source)
 
+    private fun latitudeNorth(meters: Double) = 50.0 + meters / EARTH_RADIUS_METERS / RADIANS
+
     @Test fun confirmedStandstillRejectsJumpsBeyondFixError() {
         val throttle = TrackThrottle()
         throttle.recorded(point(accuracy = 5.0))
@@ -475,6 +477,36 @@ class TrackThrottleTests {
         assertTrue(moved >= 8.0 && moved < 30.0, "moved was $moved")
         assertTrue(throttle.shouldRecord(point(lat = 50.00018, heading = 30.0, speed = 2.0)))
         assertFalse(throttle.shouldRecord(point(heading = 30.0, speed = 2.0)))
+    }
+
+    @Test fun slowGnssCapsDistanceAtFortyMetersAndIntervalAtThirtySeconds() {
+        val far = latitudeNorth(47.0)
+        val mid = latitudeNorth(37.0)
+        val near = latitudeNorth(22.0)
+        val farMoved = distanceMeters(50.0, 30.0, far, 30.0)
+        val midMoved = distanceMeters(50.0, 30.0, mid, 30.0)
+        val nearMoved = distanceMeters(50.0, 30.0, near, 30.0)
+        assertTrue(farMoved >= 45.0 && farMoved < 50.0, "far was $farMoved")
+        assertTrue(midMoved >= 35.0 && midMoved < 40.0, "mid was $midMoved")
+        assertTrue(nearMoved >= 20.0 && nearMoved < 25.0, "near was $nearMoved")
+
+        fun record(speed: Double, lat: Double, elapsed: Double, source: LocationSource): Boolean {
+            val throttle = TrackThrottle()
+            throttle.recorded(point(speed = speed, source = source))
+            return throttle.shouldRecord(point(time = 1.0 + elapsed, lat = lat, speed = speed, source = source))
+        }
+
+        assertTrue(record(2.0, far, 25.0, LocationSource.fused))
+        assertFalse(record(2.0, near, 10.0, LocationSource.fused))
+        assertFalse(record(2.0, mid, 25.0, LocationSource.fused))
+        assertTrue(record(2.0, mid, 30.0, LocationSource.fused))
+        assertFalse(record(2.0, near, 30.0, LocationSource.fused))
+        assertFalse(record(0.4, far, 25.0, LocationSource.fused))
+        assertTrue(record(0.5, far, 25.0, LocationSource.fused))
+        assertTrue(record(3.0, far, 25.0, LocationSource.fused))
+        assertFalse(record(4.0, far, 25.0, LocationSource.fused))
+        assertFalse(record(2.0, far, 25.0, LocationSource.deadReckoning))
+        assertTrue(record(2.0, far, 25.0, LocationSource.gps))
     }
 
     @Test fun bearingDifferenceWrapsAcrossNorth() {
