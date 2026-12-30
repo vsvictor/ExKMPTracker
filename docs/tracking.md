@@ -207,7 +207,7 @@ A single miss is rejected as an implausible jump and the state, including the ta
 origin, is restored. Three consecutive precise fixes within `max(40 m, 2 × accuracy)` of
 the previous rejected fix reinitialize the filter. That leaves a biased lock. A network
 fix does not reinitialize. Accepted measurements are sequential scalar updates (east,
-north, then speed when known, then course when `v > 0.5 m/s`) in **Joseph form**:
+north, then speed when known, then course from GNSS or fused when `v > 0.3 m/s` and the shift is at least 8 m) in **Joseph form**:
 
 ```
 K = P H ᵀ / (H P Hᵀ + σ²)
@@ -215,8 +215,9 @@ x ← x + K·residual          (the course residual is wrapped as an angle)
 P ← (I − K H) P (I − K H)ᵀ + K σ² Kᵀ
 ```
 
-Joseph form keeps `P` positive semi-definite despite floating-point error. Course is
-corrected above 0.5 m/s, so walking does not keep a stale course. Speed below 0.3 m/s is
+Joseph form keeps `P` positive semi-definite despite floating-point error. Course
+comes from GNSS or fused when `v > 0.3 m/s` and the shift is at least 8 m; a shorter
+shift keeps the previous course. Speed below 0.3 m/s is
 integrated and is not forced to zero.
 
 ### 4.7 Reported accuracy
@@ -473,7 +474,7 @@ contract is described in [algorithm.md](algorithm.md) and [coopnav.md](coopnav.m
 | Integration step | ≤ 0.1 s | `TrackingFilter` |
 | Maximum plausible speed | 220 km/h | `MAX_SPEED` |
 | ZUPT quiet threshold | 10 samples × < 0.2 m/s² | `TrackerBloc.quietMotion` |
-| Minimum course-update speed | > 0.5 m/s | `MIN_COURSE_UPDATE_SPEED_MPS` |
+| Minimum course-update speed | GNSS or fused, `v > 0.3 m/s` and a shift of at least 8 m | `MIN_COURSE_UPDATE_SPEED_MPS` |
 | Course age for longitudinal acceleration | 3 s | `AndroidSensorController`, `IosAcceptedCourseReference` |
 | Lateral NHC noise / s | 0.1 m² | vehicle-mode process noise |
 | Gyro bias EMA | 0.98/0.02, gate 0.05 rad/s | `TrackerBloc` |

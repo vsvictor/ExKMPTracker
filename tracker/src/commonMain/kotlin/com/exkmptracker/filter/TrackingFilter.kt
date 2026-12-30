@@ -151,7 +151,12 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
             if (fix.source != LocationSource.network && fix.hasReliableSpeed()) {
                 update(2, fix.speedMps, speedVariance(fix))
             }
-            if (fix.source != LocationSource.network && fix.bearingDegrees >= 0 && x[2] > MIN_COURSE_UPDATE_SPEED_MPS) {
+            if ((fix.source == LocationSource.gps || fix.source == LocationSource.fused) &&
+                fix.bearingDegrees >= 0 &&
+                x[2] > MIN_COURSE_UPDATE_SPEED_MPS &&
+                distanceMeters(previous.latitude, previous.longitude, fix.latitude, fix.longitude) >=
+                    MIN_COURSE_UPDATE_SHIFT_METERS
+            ) {
                 update(3, fix.bearingDegrees * RADIANS, headingVariance(fix))
             }
         }
@@ -509,7 +514,8 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         private const val MIN_POSITION_SIGMA_METERS = 3.0
         private const val COARSE_REINIT_SECONDS = 60.0
         private const val NETWORK_SIGMA_METERS = 30.0
-        private const val MIN_COURSE_UPDATE_SPEED_MPS = 0.5
+        private const val MIN_COURSE_UPDATE_SPEED_MPS = 0.3
+        private const val MIN_COURSE_UPDATE_SHIFT_METERS = 8.0
         private const val CLUSTER_RADIUS_METERS = 40.0
         private const val CLUSTER_COUNT = 3
         private const val TANGENT_RECENTER_METERS = 2_000.0

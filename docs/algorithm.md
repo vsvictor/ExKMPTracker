@@ -53,7 +53,8 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
   still sets the state. A network fix that has passed the existing entry checks
   remains the anchor of the jump check.
 - Speed/course accuracy uses provider values with conservative fallbacks.
-  Course updates require speed > 0.5 m/s. Speed below 0.3 m/s is integrated;
+  Course updates require GNSS or fused, speed > 0.3 m/s, and a shift of at
+  least 8 m from the previous accepted fix. Speed below 0.3 m/s is integrated;
   it is not forced to zero.
 - Prediction uses ≤ 0.1 s steps, acceleration clamped to ±6 m/s², yaw to
   ±3 rad/s, Joseph covariance updates, and lower lateral noise in vehicle mode.

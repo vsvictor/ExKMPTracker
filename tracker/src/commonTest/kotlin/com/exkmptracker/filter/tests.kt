@@ -13,6 +13,11 @@ class TrackingFilterTests {
 
     private fun latitudeNorth(meters: Double) = 50.0 + meters / EARTH_RADIUS_METERS / RADIANS
 
+    private fun shortestCourseDegrees(from: Double, to: Double): Double {
+        val turn = abs(to - from) % 360.0
+        return min(turn, 360.0 - turn)
+    }
+
     @Test fun initialAccuracyUses68PercentRadius() {
         val result = assertNotNull(TrackingFilter().fix(fix(accuracy = 8.0)))
         assertEquals(8.0, result.accuracyMeters, 1e-8)
@@ -41,11 +46,36 @@ class TrackingFilterTests {
 
     @Test fun courseUpdatesWhileWalking() {
         val filter = TrackingFilter()
-        filter.fix(fix(speed = 1.0, heading = 0.0).copy(
-            speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0))
+        val first = assertNotNull(filter.fix(fix(speed = 1.0, heading = 0.0).copy(
+            speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
         val next = assertNotNull(filter.fix(fix(time = 2.0, lat = 50.000009, speed = 1.0, heading = 90.0)
             .copy(speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
-        assertTrue(next.bearingDegrees > 10.0, "bearing was ${next.bearingDegrees}")
+        assertTrue(shortestCourseDegrees(first.bearingDegrees, next.bearingDegrees) < 1.0)
+    }
+
+    @Test fun courseUpdatesAfterAnEightMeterShift() {
+        for (source in listOf(LocationSource.gps, LocationSource.fused)) {
+            val filter = TrackingFilter()
+            val first = assertNotNull(filter.fix(fix(
+                time = 1.0, speed = 0.4, heading = 0.0, source = source,
+            ).copy(speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
+            assertTrue(shortestCourseDegrees(0.0, first.bearingDegrees) < 1.0)
+            val lat = latitudeNorth(10.0)
+            assertTrue(distanceMeters(50.0, 30.0, lat, 30.0) >= 8.0)
+            val next = assertNotNull(filter.fix(fix(
+                time = 2.0, lat = lat, speed = 0.4, heading = 40.0, source = source,
+            ).copy(speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
+            assertTrue(next.bearingDegrees > 20.0)
+        }
+    }
+
+    @Test fun courseStaysWithoutAnEightMeterShift() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, speed = 0.4, heading = 0.0).copy(
+            speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
+        val next = assertNotNull(filter.fix(fix(time = 2.0, speed = 0.4, heading = 40.0).copy(
+            speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0)))
+        assertTrue(shortestCourseDegrees(first.bearingDegrees, next.bearingDegrees) < 1.0)
     }
 
     @Test fun inaccurateDopplerDoesNotSeedOrPullTheVelocityEstimate() {
@@ -682,6 +712,12 @@ class StopAnchorTests {
     private fun fix(time: Double = 2.0, lat: Double = 50.0, accuracy: Double = 8.0, speed: Double = 0.0,
                     lon: Double = 30.0, source: LocationSource = LocationSource.gps) =
         LocationFix(lat, lon, accuracy, (time * 1000).toLong(), time, source, speed)
+
+    @Test fun activeAnchorPublishesTheAnchorCourse() {
+        val stop = StopAnchor()
+        stop.begin(estimate().copy(bearingDegrees = 25.0))
+        assertEquals(25.0, assertNotNull(stop.estimate(31.0)).bearingDegrees, 1e-6)
+    }
 
     @Test fun fixedAnchorDoesNotDriftAndUncertaintyGrows() {
         val stop = StopAnchor()
