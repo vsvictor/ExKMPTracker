@@ -91,6 +91,11 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         }
         val previous = lastFix
         if (previous != null && fix.monotonicSeconds <= time) return reject("Non-monotonic fix")
+        // A network fix keeps the accepted mean. It still anchors the next jump check.
+        if (previous != null && fix.source == LocationSource.network) {
+            rememberJumpAnchor(fix, unpublished = false)
+            return reject("Network fix does not move an existing filter")
+        }
         val variance = positionVariance(fix, strongCn0DbHz)
         val gap = if (previous == null) Double.POSITIVE_INFINITY else fix.monotonicSeconds - previous.monotonicSeconds
         if (previous == null || gap > minOf(REINITIALIZATION_GAP_SECONDS, config.predictionHorizonSeconds)) {

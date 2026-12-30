@@ -160,6 +160,83 @@ class TrackingFilterTests {
         assertEquals(50.01, recovered.latitude, 1e-9)
     }
 
+    @Test fun networkFixAfterThirtySecondsDoesNotMoveTheEstimate() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0, speed = 0.0)))
+        val networkLat = latitudeNorth(100.0)
+        val moved = distanceMeters(50.0, 30.0, networkLat, 30.0)
+        assertTrue(moved > 50.0 && moved < 2.0 * 30.0 * 1.25 + 5.0 + 40.0)
+        assertNull(filter.fix(fix(
+            time = 31.0, lat = networkLat, accuracy = 40.0, speed = 0.0, source = LocationSource.network,
+        )))
+        assertEquals("Network fix does not move an existing filter", filter.rejection)
+        assertNull(filter.predict(200.0, 0.0, 0.0))
+        val held = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, held.latitude, held.longitude) < 0.05)
+        assertTrue(held.accuracyMeters >= first.accuracyMeters)
+        val nextLat = latitudeNorth(15.0)
+        val next = assertNotNull(filter.fix(fix(time = 33.0, lat = nextLat, speed = 5.0, accuracy = 5.0)))
+        assertEquals(nextLat, next.latitude, 1e-9)
+        assertTrue(distanceMeters(first.latitude, first.longitude, next.latitude, next.longitude) > 10.0)
+    }
+
+    @Test fun networkFixAfterTheCoarseWindowDoesNotReinitialize() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0, speed = 0.0)))
+        val networkLat = latitudeNorth(100.0)
+        val moved = distanceMeters(50.0, 30.0, networkLat, 30.0)
+        assertTrue(moved > 50.0 && moved < 2.0 * 70.0 * 1.25 + 5.0 + 40.0)
+        assertNull(filter.fix(fix(
+            time = 71.0, lat = networkLat, accuracy = 40.0, speed = 0.0, source = LocationSource.network,
+        )))
+        val held = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, held.latitude, held.longitude) < 0.05)
+        assertTrue(held.accuracyMeters >= first.accuracyMeters)
+    }
+
+    @Test fun networkFixInsideTheChiSquareGateDoesNotMoveEastOrNorth() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0, speed = 0.0)))
+        val networkLat = latitudeNorth(80.0)
+        val moved = distanceMeters(50.0, 30.0, networkLat, 30.0)
+        assertTrue(moved > 50.0)
+        assertNull(filter.fix(fix(
+            time = 6.0, lat = networkLat, accuracy = 40.0, speed = 0.0, source = LocationSource.network,
+        )))
+        val held = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, held.latitude, held.longitude) < 0.05)
+    }
+
+    @Test fun laterNetworkFixDoesNotReplaceTheFirstNetworkFix() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, accuracy = 40.0, source = LocationSource.network)))
+        val networkLat = latitudeNorth(100.0)
+        val moved = distanceMeters(first.latitude, first.longitude, networkLat, 30.0)
+        assertTrue(moved < 2.0 * 30.0 * 1.25 + 40.0 + 40.0)
+        assertNull(filter.fix(fix(
+            time = 31.0, lat = networkLat, accuracy = 40.0, speed = 0.0, source = LocationSource.network,
+        )))
+        val held = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, held.latitude, held.longitude) < 0.05)
+    }
+
+    @Test fun networkFixRemainsTheJumpAnchor() {
+        val filter = TrackingFilter()
+        val first = assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0, speed = 0.0)))
+        val far = latitudeNorth(10_000.0)
+        val fromNetwork = distanceMeters(far, 30.0, 50.0, 30.0)
+        assertTrue(fromNetwork > (220.0 / 3.6) * 130.0 + 5.0 + 100.0)
+        assertNull(filter.fix(fix(
+            time = 10.0, lat = far, accuracy = 40.0, speed = 0.0, source = LocationSource.network,
+        )))
+        val held = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, held.latitude, held.longitude) < 0.05)
+        assertNull(filter.fix(fix(time = 140.0, accuracy = 5.0, speed = 0.0)))
+        assertContains(assertNotNull(filter.rejection), "Implausible position jump")
+        val still = assertNotNull(filter.stationary())
+        assertTrue(distanceMeters(first.latitude, first.longitude, still.latitude, still.longitude) < 0.05)
+    }
+
     @Test fun coarseClusterCannotReplaceAPreciseLock() {
         val filter = TrackingFilter()
         val locked = assertNotNull(filter.fix(fix(accuracy = 5.0)))

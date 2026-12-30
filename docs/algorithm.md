@@ -46,6 +46,12 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
   plus the end radii, or when `strongCn0DbHz` is at least 32, or when the gap from
   the last accepted fix is over 15 s. C/N0 not above 20 forbids that initialization.
   A missing C/N0 is not strong. A coarse cluster does not do this. The 60 s rule stays.
+  When a fix has already been accepted, a network fix does not update east and
+  north and does not set the state again. The latitude and longitude of the
+  estimate stay. Position variance may grow and does not become tighter than the
+  existing 3 m and the 30 m network addition. The first fix of an empty filter
+  still sets the state. A network fix that has passed the existing entry checks
+  remains the anchor of the jump check.
 - Speed/course accuracy uses provider values with conservative fallbacks.
   Course updates require speed > 0.5 m/s. Speed below 0.3 m/s is integrated;
   it is not forced to zero.
