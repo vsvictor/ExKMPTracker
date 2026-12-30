@@ -41,9 +41,11 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
 - Android 68% horizontal radius converts to per-axis variance using
   `2.27886856637673`; reported uncertainty uses the largest covariance eigenvalue.
 - Position innovations must pass the 2D 99.9% chi-square gate (`13.8155`).
-  A single failure leaves the state unchanged. Three consecutive precise fixes
-  (accuracy ≤ 25 m) that agree with each other reinitialize the filter, so a biased
-  lock can be left. A coarse cluster cannot.
+  A single failure leaves the state unchanged. Three agreeing precise fixes
+  reinitialize the filter only when the path is not greater than speed × time × 1.25
+  plus the end radii, or when `strongCn0DbHz` is at least 32, or when the gap from
+  the last accepted fix is over 15 s. C/N0 not above 20 forbids that initialization.
+  A missing C/N0 is not strong. A coarse cluster does not do this. The 60 s rule stays.
 - Speed/course accuracy uses provider values with conservative fallbacks.
   Course updates require speed > 0.5 m/s. Speed below 0.3 m/s is integrated;
   it is not forced to zero.

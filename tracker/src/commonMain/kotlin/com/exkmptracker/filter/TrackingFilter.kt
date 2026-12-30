@@ -99,6 +99,11 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
             if (previous != null && !fix.isPreciseFix() && previous.isPreciseFix() && gap <= COARSE_REINIT_SECONDS) {
                 return reject("Coarse fix cannot replace a recent precise position")
             }
+            // A finite C/N0 at or below 20 is a reflected cluster, not a new lock.
+            // A coarse fix and a network fix do not take this prohibition.
+            if (previous != null && fix.isPreciseFix() && cn0ForbidsReinit(strongCn0DbHz)) {
+                return reject("Weak C/N0 forbids reinitialization")
+            }
             resetTo(fix, variance)
         } else {
             val savedX = x.copyOf()
@@ -123,9 +128,11 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
                 time = savedTime
                 originLatitude = savedOriginLatitude
                 originLongitude = savedOriginLongitude
-                // One spike stays rejected. Three precise fixes that agree with each other
-                // are a new position, not a lock on the previous bias.
-                if (fix.isPreciseFix() && noteRejectedCluster(fix)) {
+                // One spike stays rejected. Three precise fixes that agree reinitialize
+                // only when the path fits the reported motion or C/N0 is at least 32.
+                if (fix.isPreciseFix() && noteRejectedCluster(fix) &&
+                    clusterMayReinitialize(previous, fix, strongCn0DbHz)
+                ) {
                     resetTo(fix, variance)
                     acceptReference(fix)
                     rejection = null
@@ -410,6 +417,39 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         val sigma = max(MIN_POSITION_SIGMA_METERS, scaled)
         return sigma * sigma / CHI_68
     }
+
+    /** Finite C/N0 at or below 20 blocks a precise reinit. Missing and non-finite do not. */
+    private fun cn0ForbidsReinit(strongCn0DbHz: Double?): Boolean {
+        val cn0 = strongCn0DbHz ?: return false
+        return cn0.isFinite() && cn0 <= WEAK_CN0_DB_HZ
+    }
+
+    /** Finite C/N0 at or above 32 is a strong solution. Missing and non-finite are not. */
+    private fun cn0IsStrong(strongCn0DbHz: Double?): Boolean {
+        val cn0 = strongCn0DbHz ?: return false
+        return cn0.isFinite() && cn0 >= STRONG_CN0_DB_HZ
+    }
+
+    /**
+     * The agreeing cluster is a new position when this call's C/N0 is strong, or when
+     * the path from the last accepted fix fits the reported speed. C/N0 at or below 20
+     * forbids both. The 15 s gap stays on the outer branch and is not a second timer here.
+     */
+    private fun clusterMayReinitialize(last: LocationFix, next: LocationFix, strongCn0DbHz: Double?): Boolean {
+        if (cn0ForbidsReinit(strongCn0DbHz)) return false
+        return cn0IsStrong(strongCn0DbHz) || pathWithinReportedMotion(last, next)
+    }
+
+    /** Negative and non-finite speeds are zero. The 2 m/s jump floor is not used. */
+    private fun pathWithinReportedMotion(last: LocationFix, next: LocationFix): Boolean {
+        val moved = distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude)
+        val dt = next.monotonicSeconds - last.monotonicSeconds
+        val speed = max(motionSpeed(last.speedMps), motionSpeed(next.speedMps))
+        val allowed = speed * dt * MEDIUM_GAP_SPEED_FACTOR + last.accuracyMeters + next.accuracyMeters
+        return moved <= allowed
+    }
+
+    private fun motionSpeed(speedMps: Double) = if (speedMps.isFinite() && speedMps > 0.0) speedMps else 0.0
 
     private fun noteRejectedCluster(fix: LocationFix): Boolean {
         val agrees = !rejectedLatitude.isNaN() &&

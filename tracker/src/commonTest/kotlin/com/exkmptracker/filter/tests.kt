@@ -11,6 +11,8 @@ class TrackingFilterTests {
                     source: LocationSource = LocationSource.gps, mock: Boolean = false) =
         LocationFix(lat, lon, accuracy, (time * 1000).toLong(), time, source, speed, heading, isMock = mock)
 
+    private fun latitudeNorth(meters: Double) = 50.0 + meters / EARTH_RADIUS_METERS / RADIANS
+
     @Test fun initialAccuracyUses68PercentRadius() {
         val result = assertNotNull(TrackingFilter().fix(fix(accuracy = 8.0)))
         assertEquals(8.0, result.accuracyMeters, 1e-8)
@@ -60,7 +62,101 @@ class TrackingFilterTests {
         filter.fix(fix())
         assertNull(filter.fix(fix(time = 2.0, lat = 50.01)))
         assertNull(filter.fix(fix(time = 3.0, lat = 50.01)))
-        val recovered = assertNotNull(filter.fix(fix(time = 4.0, lat = 50.01)))
+        assertNull(filter.fix(fix(time = 4.0, lat = 50.01)))
+    }
+
+    @Test fun kinematicClusterReplacesABiasedLock() {
+        val filter = TrackingFilter()
+        val lat = latitudeNorth(50.0)
+        val moved = distanceMeters(50.0, 30.0, lat, 30.0)
+        assertTrue(moved <= 12.0 * 3.0 * 1.25 + 5.0 + 5.0, "moved was $moved")
+        filter.fix(fix(time = 1.0, speed = 0.0, accuracy = 5.0))
+        assertNull(filter.fix(fix(time = 2.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        val recovered = assertNotNull(filter.fix(fix(time = 4.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        assertEquals(lat, recovered.latitude, 1e-9)
+    }
+
+    @Test fun shortUnreachableClusterDoesNotJump() {
+        val filter = TrackingFilter()
+        val lat = latitudeNorth(80.0)
+        val moved = distanceMeters(50.0, 30.0, lat, 30.0)
+        assertTrue(moved > 5.0 * 3.0 * 1.25 + 10.0, "moved was $moved")
+        filter.fix(fix(time = 1.0, speed = 0.0, accuracy = 5.0))
+        assertNull(filter.fix(fix(time = 2.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 4.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        val kept = assertNotNull(filter.fix(fix(time = 5.0, accuracy = 5.0)))
+        assertEquals(50.0, kept.latitude, 1e-4)
+    }
+
+    @Test fun sameClusterAfterFifteenSecondsReinitializes() {
+        val filter = TrackingFilter()
+        val lat = latitudeNorth(80.0)
+        filter.fix(fix(time = 1.0, speed = 5.0, accuracy = 5.0))
+        assertNull(filter.fix(fix(time = 2.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 4.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        val recovered = assertNotNull(filter.fix(fix(time = 20.0, lat = lat, speed = 5.0, accuracy = 5.0)))
+        assertEquals(lat, recovered.latitude, 1e-9)
+    }
+
+    @Test fun strongCn0ClusterReinitializesImmediately() {
+        val filter = TrackingFilter()
+        val lat = latitudeNorth(80.0)
+        filter.fix(fix())
+        assertNull(filter.fix(fix(time = 2.0, lat = lat), strongCn0DbHz = 32.0))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat), strongCn0DbHz = 32.0))
+        val recovered = assertNotNull(filter.fix(fix(time = 4.0, lat = lat), strongCn0DbHz = 32.0))
+        assertEquals(lat, recovered.latitude, 1e-9)
+    }
+
+    @Test fun cn0AtThirtyOneDoesNotReinitializeImmediately() {
+        val filter = TrackingFilter()
+        val lat = latitudeNorth(80.0)
+        filter.fix(fix())
+        assertNull(filter.fix(fix(time = 2.0, lat = lat), strongCn0DbHz = 31.0))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat), strongCn0DbHz = 31.0))
+        assertNull(filter.fix(fix(time = 4.0, lat = lat), strongCn0DbHz = 31.0))
+    }
+
+    @Test fun weakCn0ForbidsKinematicAndFifteenSecondReinit() {
+        val near = latitudeNorth(50.0)
+        val far = latitudeNorth(80.0)
+        val blockedNear = TrackingFilter()
+        blockedNear.fix(fix(time = 1.0, speed = 0.0, accuracy = 5.0))
+        assertNull(blockedNear.fix(fix(time = 2.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 20.0))
+        assertNull(blockedNear.fix(fix(time = 3.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 20.0))
+        assertNull(blockedNear.fix(fix(time = 4.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 20.0))
+        val stayedNear = assertNotNull(blockedNear.fix(fix(time = 5.0, accuracy = 5.0)))
+        assertEquals(50.0, stayedNear.latitude, 1e-4)
+
+        val blockedFar = TrackingFilter()
+        blockedFar.fix(fix(time = 1.0, speed = 5.0, accuracy = 5.0))
+        assertNull(blockedFar.fix(fix(time = 20.0, lat = far, speed = 5.0, accuracy = 5.0), strongCn0DbHz = 20.0))
+        val stayed = assertNotNull(blockedFar.fix(fix(time = 21.0, accuracy = 5.0)))
+        assertEquals(50.0, stayed.latitude, 1e-4)
+
+        val allowedNear = TrackingFilter()
+        allowedNear.fix(fix(time = 1.0, speed = 0.0, accuracy = 5.0))
+        assertNull(allowedNear.fix(fix(time = 2.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 21.0))
+        assertNull(allowedNear.fix(fix(time = 3.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 21.0))
+        val moved = assertNotNull(allowedNear.fix(fix(time = 4.0, lat = near, speed = 12.0, accuracy = 5.0), strongCn0DbHz = 21.0))
+        assertEquals(near, moved.latitude, 1e-9)
+
+        val allowedFar = TrackingFilter()
+        allowedFar.fix(fix(time = 1.0, speed = 5.0, accuracy = 5.0))
+        val jumped = assertNotNull(allowedFar.fix(fix(time = 20.0, lat = far, speed = 5.0, accuracy = 5.0), strongCn0DbHz = 21.0))
+        assertEquals(far, jumped.latitude, 1e-9)
+    }
+
+    @Test fun networkFixDoesNotEnterTheRejectedCluster() {
+        val filter = TrackingFilter()
+        filter.fix(fix())
+        assertNull(filter.fix(fix(time = 2.0, lat = 50.01), strongCn0DbHz = 32.0))
+        assertNull(filter.fix(fix(time = 3.0, lat = 50.01, accuracy = 50.0, source = LocationSource.network)))
+        assertNull(filter.fix(fix(time = 4.0, lat = 50.01), strongCn0DbHz = 32.0))
+        val recovered = assertNotNull(filter.fix(fix(time = 5.0, lat = 50.01), strongCn0DbHz = 32.0))
         assertEquals(50.01, recovered.latitude, 1e-9)
     }
 
