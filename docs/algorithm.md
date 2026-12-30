@@ -87,7 +87,12 @@ also enters it, even when Doppler still reports a crawl, so parked wander is not
 travel. After a precise fix faster than 0.5 m/s, one later slow sample does not:
 two consecutive slow precise fixes are required. Two consecutive non-network
 fixes that are both faster than 1 m/s and farther than `max(20 m, 2.5 × accuracy)`
-exit the hold. A speed spike or a single position jump does not. Network fixes
+exit the hold. The hold also ends on two consecutive non-network precise fixes,
+each faster than 1 m/s with a reliable speed, when the step between them is at
+least `max(8 m, 0.5 × the later fix's accuracy)`, the second is farther from the
+anchor than the first, and the direction does not reverse past the reversal
+threshold already in the code, even if neither fix has left
+`max(20 m, 2.5 × accuracy)`. A speed spike or a single position jump does not. Network fixes
 cannot release a stop. Transient jolts cannot release the hold.
 Five seconds of continuous IMU motion can release it only without a precise fix
 during those five seconds.

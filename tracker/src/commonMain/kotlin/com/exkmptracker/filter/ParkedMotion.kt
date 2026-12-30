@@ -24,6 +24,8 @@ internal class ParkedMotion {
 
     private val samples = ArrayDeque<Sample>()
     private var departureSamples = 0
+    /** Two precise steps inside the hold. [clear] and a fix that breaks the pair erase it. */
+    private var insideCandidate: LocationFix? = null
     var confirmedTravelSpeedMps: Double? = null
         private set
 
@@ -31,6 +33,7 @@ internal class ParkedMotion {
         samples.clear()
         departureSamples = 0
         confirmedTravelSpeedMps = null
+        insideCandidate = null
     }
 
     fun hasSamples(): Boolean = samples.isNotEmpty()
@@ -48,7 +51,10 @@ internal class ParkedMotion {
     /** True when a precise fix has stayed in a non-travelling blob for the whole window. */
     fun observe(fix: LocationFix): Boolean {
         confirmedTravelSpeedMps = null
-        if (!fix.isPreciseFix()) return false
+        if (!fix.isPreciseFix()) {
+            insideCandidate = null
+            return false
+        }
         val previous = samples.lastOrNull()
         if (previous != null && fix.monotonicSeconds < previous.time) clear()
         val reliableDrivingSpeed = fix.speedMps >= DRIVING_SPEED_MPS && fix.hasReliableSpeed()
@@ -58,7 +64,10 @@ internal class ParkedMotion {
             fix.hasReliableSpeed(), fix.accuracyMeters)
         if (origin != null && distance(origin, candidate) > gate(fix.accuracyMeters)) {
             if (leaving(origin, candidate)) {
+                insideCandidate = null
                 departureSamples++
+            } else if (releaseByInsidePair(origin, fix)) {
+                return false
             }
             samples.addLast(candidate)
             val travelSpeed = confirmedTravelSpeed()
@@ -70,6 +79,7 @@ internal class ParkedMotion {
             }
             return false
         }
+        if (origin != null && releaseByInsidePair(origin, fix)) return false
         departureSamples = 0
         samples.addLast(candidate)
         val newest = fix.monotonicSeconds
@@ -172,6 +182,51 @@ internal class ParkedMotion {
     private fun leaving(origin: Sample, fix: Sample) =
         fix.reliableSpeed && fix.speed > RELEASE_SPEED_MPS &&
             distance(origin, fix) > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracy)
+
+    /**
+     * Same pair as [StopAnchor], on the window origin. A fix that does not continue
+     * the pair is not stored as the next start. [clear] runs before the reported speed.
+     */
+    private fun releaseByInsidePair(origin: Sample, fix: LocationFix): Boolean {
+        val previous = insideCandidate
+        if (!startsInsidePair(fix)) {
+            insideCandidate = null
+            return false
+        }
+        if (previous == null) {
+            insideCandidate = fix
+            return false
+        }
+        val completes = startsInsidePair(previous) &&
+            previous.monotonicSeconds < fix.monotonicSeconds &&
+            distanceMeters(previous.latitude, previous.longitude, fix.latitude, fix.longitude) >=
+            max(8.0, 0.5 * fix.accuracyMeters) &&
+            distanceMeters(origin.latitude, origin.longitude, fix.latitude, fix.longitude) >
+            distanceMeters(origin.latitude, origin.longitude, previous.latitude, previous.longitude) &&
+            insideTurn(origin, previous, fix) <= REVERSAL_RADIANS
+        val speed = fix.speedMps
+        insideCandidate = null
+        if (!completes) return false
+        clear()
+        confirmedTravelSpeedMps = speed
+        return true
+    }
+
+    private fun startsInsidePair(fix: LocationFix) =
+        fix.isPreciseFix() && fix.speedMps > RELEASE_SPEED_MPS && fix.hasReliableSpeed()
+
+    private fun insideTurn(origin: Sample, first: LocationFix, second: LocationFix) =
+        abs(wrapRadians(
+            course(origin.latitude, origin.longitude, first.latitude, first.longitude) -
+                course(first.latitude, first.longitude, second.latitude, second.longitude),
+        ))
+
+    private fun course(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): Double {
+        val north = (toLat - fromLat) * RADIANS * EARTH_RADIUS_METERS
+        val east = wrapRadians((toLon - fromLon) * RADIANS) *
+            EARTH_RADIUS_METERS * cos(fromLat * RADIANS)
+        return atan2(east, north)
+    }
 
     private fun pathLength(): Double {
         var path = 0.0

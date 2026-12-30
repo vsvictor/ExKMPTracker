@@ -16,6 +16,8 @@ internal class StopAnchor(
     private var began = 0.0
     private var departureSamples = 0
     private val slowDepartureCandidates = mutableListOf<LocationFix>()
+    /** Survives [resetDepartureEvidence]. A fix that does not continue the pair clears it. */
+    private var insideCandidate: LocationFix? = null
 
     val active: Boolean get() = anchor != null
 
@@ -31,6 +33,7 @@ internal class StopAnchor(
         began = estimate.monotonicSeconds
         departureSamples = 0
         slowDepartureCandidates.clear()
+        insideCandidate = null
     }
 
     /**
@@ -41,19 +44,25 @@ internal class StopAnchor(
      */
     fun confirmDeparture(fix: LocationFix): DepartureConfirmation? {
         val held = departureAnchor ?: return null
-        if (fix.source == LocationSource.network) return null
+        if (fix.source == LocationSource.network) {
+            insideCandidate = null
+            return null
+        }
         if (!fix.accuracyMeters.isFinite() || fix.accuracyMeters <= 0.0 ||
             !fix.monotonicSeconds.isFinite()
         ) {
             resetDepartureEvidence()
+            insideCandidate = null
             return null
         }
         val moved = distanceMeters(held.latitude, held.longitude, fix.latitude, fix.longitude)
         val outsideHold = moved > max(RELEASE_DISTANCE_METERS, 2.5 * fix.accuracyMeters)
         if (!outsideHold) {
+            val released = pairedDeparture(held, fix)
             resetDepartureEvidence()
-            return null
+            return released
         }
+        insideCandidate = null
 
         if (fix.speedMps > RELEASE_SPEED_MPS && fix.hasReliableSpeed()) {
             slowDepartureCandidates.clear()
@@ -81,6 +90,48 @@ internal class StopAnchor(
             slowDepartureCandidates.removeAt(0)
         }
         return corroboratedSlowDepartureSpeedMps()?.let(::DepartureConfirmation)
+    }
+
+    /**
+     * Two precise steps inside the hold. The candidate is stored before
+     * [resetDepartureEvidence] and is not one of the fields that reset clears.
+     * A fix that does not continue the pair is not kept as the next start.
+     */
+    private fun pairedDeparture(anchor: TrackEstimate, fix: LocationFix): DepartureConfirmation? {
+        val previous = insideCandidate
+        if (!startsInsidePair(fix)) {
+            insideCandidate = null
+            return null
+        }
+        if (previous == null) {
+            insideCandidate = fix
+            return null
+        }
+        val completes = startsInsidePair(previous) &&
+            previous.monotonicSeconds < fix.monotonicSeconds &&
+            distanceMeters(previous.latitude, previous.longitude, fix.latitude, fix.longitude) >=
+            max(8.0, 0.5 * fix.accuracyMeters) &&
+            distanceMeters(anchor.latitude, anchor.longitude, fix.latitude, fix.longitude) >
+            distanceMeters(anchor.latitude, anchor.longitude, previous.latitude, previous.longitude) &&
+            insideTurn(anchor, previous, fix) <= REVERSAL_RADIANS
+        insideCandidate = null
+        return if (completes) DepartureConfirmation(fix.speedMps) else null
+    }
+
+    private fun startsInsidePair(fix: LocationFix) =
+        fix.isPreciseFix() && fix.speedMps > RELEASE_SPEED_MPS && fix.hasReliableSpeed()
+
+    private fun insideTurn(anchor: TrackEstimate, first: LocationFix, second: LocationFix) =
+        abs(wrapRadians(
+            course(anchor.latitude, anchor.longitude, first.latitude, first.longitude) -
+                course(first.latitude, first.longitude, second.latitude, second.longitude),
+        ))
+
+    private fun course(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): Double {
+        val north = (toLat - fromLat) * RADIANS * EARTH_RADIUS_METERS
+        val east = wrapRadians((toLon - fromLon) * RADIANS) *
+            EARTH_RADIUS_METERS * cos(fromLat * RADIANS)
+        return atan2(east, north)
     }
 
     private fun resetDepartureEvidence() {

@@ -764,6 +764,123 @@ class StopAnchorTests {
                 .copy(speedAccuracyMps = 0.1)),
         ).speedMps)
     }
+
+    @Test fun twoPreciseStepsInsideTheHoldReleaseTheAnchor() {
+        val first = moving(2.0, 5.0)
+        val second = moving(3.0, 20.0)
+        assertInsideSteps(first, second)
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(first))
+        assertEquals(2.0, assertNotNull(stop.confirmDeparture(second)).speedMps)
+        val fused = StopAnchor()
+        fused.begin(estimate())
+        assertNull(fused.confirmDeparture(first.copy(source = LocationSource.fused)))
+        assertEquals(2.0, assertNotNull(
+            fused.confirmDeparture(second.copy(source = LocationSource.fused)),
+        ).speedMps)
+    }
+
+    @Test fun oneFixInsideTheOldHoldDoesNotReleaseTheAnchor() {
+        val jump = moving(2.0, 40.0)
+        val moved = distanceMeters(50.0, 30.0, jump.latitude, jump.longitude)
+        assertTrue(moved > 25.0 && moved < 62.5)
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(jump))
+    }
+
+    @Test fun returnToTheAnchorErasesTheInsideCandidate() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(moving(2.0, 5.0)))
+        assertNull(stop.confirmDeparture(moving(3.0, 0.0)))
+        assertNull(stop.confirmDeparture(moving(4.0, 20.0)))
+    }
+
+    @Test fun networkFixErasesTheInsideCandidate() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(moving(2.0, 5.0)))
+        assertNull(stop.confirmDeparture(moving(3.0, 20.0, source = LocationSource.network)))
+        assertNull(stop.confirmDeparture(moving(4.0, 20.0)))
+    }
+
+    @Test fun reversalInsideTheHoldDoesNotReleaseTheAnchor() {
+        val (first, second) = reversedPair()
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(first))
+        assertNull(stop.confirmDeparture(second))
+    }
+
+    @Test fun speedOfOneMeterPerSecondDoesNotStartTheInsidePair() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(moving(2.0, 5.0, speed = 1.0)))
+        assertNull(stop.confirmDeparture(moving(3.0, 20.0, speed = 1.0)))
+    }
+
+    @Test fun missingSpeedAccuracyDoesNotStartTheInsidePair() {
+        val stop = StopAnchor()
+        stop.begin(estimate())
+        assertNull(stop.confirmDeparture(moving(2.0, 5.0, speedAccuracy = null)))
+        assertNull(stop.confirmDeparture(moving(3.0, 20.0, speedAccuracy = null)))
+    }
+
+    private fun moving(
+        time: Double,
+        northMeters: Double,
+        eastMeters: Double = 0.0,
+        speed: Double = 2.0,
+        speedAccuracy: Double? = 0.1,
+        source: LocationSource = LocationSource.gps,
+    ) = fix(
+        time = time,
+        lat = 50.0 + northMeters / EARTH_RADIUS_METERS / RADIANS,
+        lon = 30.0 + eastMeters / (EARTH_RADIUS_METERS * cos(50.0 * RADIANS)) / RADIANS,
+        accuracy = 25.0,
+        speed = speed,
+        source = source,
+    ).copy(speedAccuracyMps = speedAccuracy)
+
+    private fun assertInsideSteps(first: LocationFix, second: LocationFix) {
+        val firstDistance = distanceMeters(50.0, 30.0, first.latitude, first.longitude)
+        val secondDistance = distanceMeters(50.0, 30.0, second.latitude, second.longitude)
+        val step = distanceMeters(first.latitude, first.longitude, second.latitude, second.longitude)
+        assertTrue(firstDistance > 0.0 && firstDistance < 8.0)
+        assertTrue(secondDistance > firstDistance && secondDistance < 25.0 && secondDistance < 62.5)
+        assertTrue(step >= 15.0 - 1e-4 && step < 25.0)
+        assertTrue(step >= max(8.0, 0.5 * second.accuracyMeters))
+    }
+
+    private fun reversedPair(): Pair<LocationFix, LocationFix> {
+        val stepMeters = 16.0
+        val bearing = 150.0 * RADIANS
+        val north = 5.0 + stepMeters * cos(bearing)
+        val east = stepMeters * sin(bearing)
+        val first = moving(2.0, 5.0)
+        val second = moving(3.0, north, east)
+        val firstDistance = distanceMeters(50.0, 30.0, first.latitude, first.longitude)
+        val secondDistance = distanceMeters(50.0, 30.0, second.latitude, second.longitude)
+        val step = distanceMeters(first.latitude, first.longitude, second.latitude, second.longitude)
+        val turn = abs(wrapRadians(
+            course(50.0, 30.0, first.latitude, first.longitude) -
+                course(first.latitude, first.longitude, second.latitude, second.longitude),
+        ))
+        assertTrue(secondDistance > firstDistance)
+        assertTrue(firstDistance < 25.0 && secondDistance < 25.0)
+        assertTrue(step >= 15.0 - 1e-4 && step < 25.0)
+        assertTrue(turn > 2.0943951023931953)
+        return first to second
+    }
+
+    private fun course(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): Double {
+        val north = (toLat - fromLat) * RADIANS * EARTH_RADIUS_METERS
+        val east = wrapRadians((toLon - fromLon) * RADIANS) *
+            EARTH_RADIUS_METERS * cos(fromLat * RADIANS)
+        return atan2(east, north)
+    }
 }
 
 class ParkedMotionTests {
@@ -831,6 +948,134 @@ class ParkedMotionTests {
         val moving = ParkedMotion()
         assertFalse(moving.observe(fix(1.0, speed = 15.0).copy(speedAccuracyMps = 0.2)))
         assertFalse(moving.hasSamples())
+    }
+
+    @Test fun twoPreciseStepsInsideTheBlobReleaseThePark() {
+        val parked = freshPark()
+        val first = moving(2.0, 5.0)
+        val second = moving(3.0, 20.0)
+        assertInsideSteps(first, second)
+        assertFalse(parked.observe(first))
+        assertNull(parked.confirmedTravelSpeedMps)
+        assertFalse(parked.observe(second))
+        assertEquals(2.0, parked.confirmedTravelSpeedMps)
+        val fused = freshPark()
+        assertFalse(fused.observe(first.copy(source = LocationSource.fused)))
+        assertFalse(fused.observe(second.copy(source = LocationSource.fused)))
+        assertEquals(2.0, fused.confirmedTravelSpeedMps)
+    }
+
+    @Test fun oneFixBeyondTheBlobAndInsideTheHoldDoesNotRelease() {
+        val parked = freshPark()
+        val jump = moving(2.0, 40.0)
+        val moved = distanceMeters(50.0, 30.0, jump.latitude, jump.longitude)
+        assertTrue(moved > 25.0 && moved < 62.5)
+        assertFalse(parked.observe(jump))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun returnToTheAnchorErasesTheParkedCandidate() {
+        val parked = freshPark()
+        assertFalse(parked.observe(moving(2.0, 5.0)))
+        assertFalse(parked.observe(moving(3.0, 0.0)))
+        assertFalse(parked.observe(moving(4.0, 20.0)))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun networkFixErasesTheParkedCandidateAndKeepsTheWindow() {
+        val parked = freshPark()
+        assertFalse(parked.observe(moving(2.0, 5.0)))
+        assertTrue(parked.hasSamples())
+        assertFalse(parked.observe(moving(3.0, 20.0, source = LocationSource.network)))
+        assertTrue(parked.hasSamples())
+        assertFalse(parked.observe(moving(4.0, 20.0)))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun reversalInsideTheBlobDoesNotReleaseThePark() {
+        val (first, second) = reversedPair()
+        val parked = freshPark()
+        assertFalse(parked.observe(first))
+        assertFalse(parked.observe(second))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun speedOfOneMeterPerSecondDoesNotStartTheParkedPair() {
+        val parked = freshPark()
+        assertFalse(parked.observe(moving(2.0, 5.0, speed = 1.0)))
+        assertFalse(parked.observe(moving(3.0, 20.0, speed = 1.0)))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    @Test fun missingSpeedAccuracyDoesNotStartTheParkedPair() {
+        val parked = freshPark()
+        assertFalse(parked.observe(moving(2.0, 5.0, speedAccuracy = null)))
+        assertFalse(parked.observe(moving(3.0, 20.0, speedAccuracy = null)))
+        assertNull(parked.confirmedTravelSpeedMps)
+    }
+
+    private fun freshPark(): ParkedMotion {
+        val parked = ParkedMotion()
+        assertFalse(parked.observe(fix(1.0, speed = 0.0)))
+        assertNull(parked.confirmedTravelSpeedMps)
+        return parked
+    }
+
+    private fun moving(
+        time: Double,
+        northMeters: Double,
+        eastMeters: Double = 0.0,
+        speed: Double = 2.0,
+        speedAccuracy: Double? = 0.1,
+        source: LocationSource = LocationSource.gps,
+    ) = LocationFix(
+        50.0 + northMeters / EARTH_RADIUS_METERS / RADIANS,
+        30.0 + eastMeters / (EARTH_RADIUS_METERS * cos(50.0 * RADIANS)) / RADIANS,
+        25.0,
+        (time * 1000).toLong(),
+        time,
+        source,
+        speed,
+        0.0,
+        speedAccuracyMps = speedAccuracy,
+    )
+
+    private fun assertInsideSteps(first: LocationFix, second: LocationFix) {
+        val firstDistance = distanceMeters(50.0, 30.0, first.latitude, first.longitude)
+        val secondDistance = distanceMeters(50.0, 30.0, second.latitude, second.longitude)
+        val step = distanceMeters(first.latitude, first.longitude, second.latitude, second.longitude)
+        assertTrue(firstDistance > 0.0 && firstDistance < 8.0)
+        assertTrue(secondDistance > firstDistance && secondDistance < 25.0 && secondDistance < 62.5)
+        assertTrue(step >= 15.0 - 1e-4 && step < 25.0)
+        assertTrue(step >= max(8.0, 0.5 * second.accuracyMeters))
+    }
+
+    private fun reversedPair(): Pair<LocationFix, LocationFix> {
+        val stepMeters = 16.0
+        val bearing = 150.0 * RADIANS
+        val north = 5.0 + stepMeters * cos(bearing)
+        val east = stepMeters * sin(bearing)
+        val first = moving(2.0, 5.0)
+        val second = moving(3.0, north, east)
+        val firstDistance = distanceMeters(50.0, 30.0, first.latitude, first.longitude)
+        val secondDistance = distanceMeters(50.0, 30.0, second.latitude, second.longitude)
+        val step = distanceMeters(first.latitude, first.longitude, second.latitude, second.longitude)
+        val turn = abs(wrapRadians(
+            course(50.0, 30.0, first.latitude, first.longitude) -
+                course(first.latitude, first.longitude, second.latitude, second.longitude),
+        ))
+        assertTrue(secondDistance > firstDistance)
+        assertTrue(firstDistance < 25.0 && secondDistance < 25.0)
+        assertTrue(step >= 15.0 - 1e-4 && step < 25.0)
+        assertTrue(turn > 2.0943951023931953)
+        return first to second
+    }
+
+    private fun course(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): Double {
+        val north = (toLat - fromLat) * RADIANS * EARTH_RADIUS_METERS
+        val east = wrapRadians((toLon - fromLon) * RADIANS) *
+            EARTH_RADIUS_METERS * cos(fromLat * RADIANS)
+        return atan2(east, north)
     }
 }
 
