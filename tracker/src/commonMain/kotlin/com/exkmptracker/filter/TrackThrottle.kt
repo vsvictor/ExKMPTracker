@@ -97,10 +97,21 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     private fun becameStationary(last: TrackEstimate, next: TrackEstimate) =
         last.source != LocationSource.stationary && next.source == LocationSource.stationary
 
-    /** Both ends are slower than a real departure and the point has not left the parking blob. */
-    private fun parkedJitter(last: TrackEstimate, next: TrackEstimate) =
-        last.speedMps < PARK_JITTER_SPEED_MPS && next.speedMps < PARK_JITTER_SPEED_MPS &&
-            distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude) < PARK_JITTER_METERS
+    /**
+     * Both ends are slower than a real departure and the point has not left the parking blob.
+     * A course change of at least this call's bearing gate, on a path of at least 8 m, is a
+     * turn, so the later turn check records it. A shorter step, and a course change with no
+     * move, stays noise.
+     */
+    private fun parkedJitter(last: TrackEstimate, next: TrackEstimate): Boolean {
+        if (last.speedMps >= PARK_JITTER_SPEED_MPS || next.speedMps >= PARK_JITTER_SPEED_MPS) return false
+        val moved = distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude)
+        if (moved >= PARK_JITTER_METERS) return false
+        if (moved >= SLOW_TURN_METERS &&
+            bearingDeltaDegrees(last.bearingDegrees, next.bearingDegrees) >= gates(next.speedMps).bearingDegrees
+        ) return false
+        return true
+    }
 
     /** While the vehicle is confirmed stationary, a jump beyond the fix error is noise, not travel. */
     private fun displacedBeyondError(last: TrackEstimate, next: TrackEstimate) =
@@ -150,6 +161,7 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
         const val DEPARTURE_TO_MPS = 2.0
         const val PARK_JITTER_SPEED_MPS = 3.0
         const val PARK_JITTER_METERS = 30.0
+        const val SLOW_TURN_METERS = 8.0
         const val SHARP_SPEED_CHANGE_MPS = 5.0
         const val ACCURACY_WORSE_METERS = 40.0
         const val ACCURACY_BETTER_METERS = 25.0

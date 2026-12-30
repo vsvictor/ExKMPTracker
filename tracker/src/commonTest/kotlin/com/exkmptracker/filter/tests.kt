@@ -372,6 +372,15 @@ class TrackThrottleTests {
         assertTrue(crawl.shouldRecord(point(lat = 50.0004, heading = 30.0, speed = 2.0)))
     }
 
+    @Test fun slowTurnOverEightMetersRecordsAndACourseGlitchDoesNot() {
+        val throttle = TrackThrottle()
+        throttle.recorded(point(speed = 2.0))
+        val moved = distanceMeters(50.0, 30.0, 50.00018, 30.0)
+        assertTrue(moved >= 8.0 && moved < 30.0, "moved was $moved")
+        assertTrue(throttle.shouldRecord(point(lat = 50.00018, heading = 30.0, speed = 2.0)))
+        assertFalse(throttle.shouldRecord(point(heading = 30.0, speed = 2.0)))
+    }
+
     @Test fun bearingDifferenceWrapsAcrossNorth() {
         val throttle = TrackThrottle()
         throttle.recorded(point(heading = 359.0, speed = 10.0))

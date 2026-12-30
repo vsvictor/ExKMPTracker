@@ -129,7 +129,9 @@ they tighten to 10 m / 6° / 12 s. A start from under 1 m/s to at least 2 m/s,
 a speed change of at least 5 m/s, a turn, a return from network/dead reckoning/
 stationary to GPS or fused, the first stationary point, and a 40 m accuracy
 worsening or a recovery to ≤ 25 m also record immediately. A step under 30 m
-while both speeds stay under 3 m/s does not record. Reported speed that the
+while both speeds stay under 3 m/s does not record, except a course change
+not less than the course threshold when the path is not less than 8 m.
+Reported speed that the
 ground track does not support does not record either. Repeating a stationary
 anchor does not record again, even when the copies differ. Ingest follows the
 same speed scale: 30 s at 2 m/s and below, 10 s at 8 m/s, and 5 s at 20 m/s
