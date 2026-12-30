@@ -18,7 +18,7 @@ import kotlin.math.max
 class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     private var previous: TrackEstimate? = null
 
-    fun shouldRecord(estimate: TrackEstimate): Boolean {
+    fun shouldRecord(estimate: TrackEstimate, stationary: Boolean = false): Boolean {
         val last = previous ?: return true
         // A held stop remains one coordinate, but is recorded periodically.
         if (last.source == LocationSource.stationary && estimate.source == LocationSource.stationary) {
@@ -28,6 +28,7 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
             accuracyShifted(last, estimate)) return true
         // A same-place speed glitch is jitter. A departure that actually moved is kept.
         if (parkedJitter(last, estimate)) return false
+        if (stationary && displacedBeyondError(last, estimate)) return false
         if (departure(last, estimate) || speedStep(last, estimate)) return true
         if (unmatchedDrift(last, estimate)) return false
         val gates = gates(estimate.speedMps)
@@ -100,6 +101,10 @@ class TrackThrottle(private val config: TrackerConfig = TrackerConfig()) {
     private fun parkedJitter(last: TrackEstimate, next: TrackEstimate) =
         last.speedMps < PARK_JITTER_SPEED_MPS && next.speedMps < PARK_JITTER_SPEED_MPS &&
             distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude) < PARK_JITTER_METERS
+
+    /** While the vehicle is confirmed stationary, a jump beyond the fix error is noise, not travel. */
+    private fun displacedBeyondError(last: TrackEstimate, next: TrackEstimate) =
+        distanceMeters(last.latitude, last.longitude, next.latitude, next.longitude) > next.accuracyMeters
 
     /**
      * Reported speed without a matching ground track is Doppler noise.

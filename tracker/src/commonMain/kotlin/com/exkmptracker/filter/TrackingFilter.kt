@@ -17,6 +17,7 @@ internal fun LocationFix.hasReliableSpeed(maxAccuracyMps: Double = MAX_RELIABLE_
 
 private const val PRECISE_FIX_ACCURACY_METERS = 25.0
 internal const val MAX_RELIABLE_SPEED_ACCURACY_MPS = 1.0
+private const val REINITIALIZATION_GAP_SECONDS = 15.0
 
 /** At or above this C/N0 the provider radius is used as reported. */
 internal const val STRONG_CN0_DB_HZ = 32.0
@@ -92,7 +93,7 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         if (previous != null && fix.monotonicSeconds <= time) return reject("Non-monotonic fix")
         val variance = positionVariance(fix, strongCn0DbHz)
         val gap = if (previous == null) Double.POSITIVE_INFINITY else fix.monotonicSeconds - previous.monotonicSeconds
-        if (previous == null || gap > config.predictionHorizonSeconds) {
+        if (previous == null || gap > minOf(REINITIALIZATION_GAP_SECONDS, config.predictionHorizonSeconds)) {
             // A 50–65 m Core Location sample is still labelled gps on iOS. It must not
             // wipe a recent precise lock just because the previous fix aged out.
             if (previous != null && !fix.isPreciseFix() && previous.isPreciseFix() && gap <= COARSE_REINIT_SECONDS) {
@@ -155,19 +156,30 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         val anchor = jumpAnchor ?: return false
         val gap = fix.monotonicSeconds - anchor.monotonicSeconds
         if (!gap.isFinite() || gap <= 0.0) return false
-        val guardsThisGap = jumpAnchorUnpublished || gap > config.predictionHorizonSeconds
+        val guardsThisGap = jumpAnchorUnpublished || gap > minOf(REINITIALIZATION_GAP_SECONDS, config.predictionHorizonSeconds)
         return guardsThisGap && displacesTooFast(fix)
     }
 
-    /** Implied speed above 220 km/h after the 100 m slack. A short gap from a published fix is allowed through. */
+    /**
+     * Medium gaps (15–120 s) are bounded by the reported speed, not by the 220 km/h
+     * limit: a fix 195 m away after 28 s at 4.28 m/s is not travel. Longer gaps (tunnels)
+     * keep the coarse bound, because the vehicle may have moved far without fixes.
+     * Short gaps are judged by the chi-square gate instead.
+     */
     private fun displacesTooFast(fix: LocationFix): Boolean {
         val anchor = jumpAnchor ?: return false
         val gap = fix.monotonicSeconds - anchor.monotonicSeconds
         if (!gap.isFinite() || gap <= 0.0) return false
-        val excess = distanceMeters(anchor.latitude, anchor.longitude, fix.latitude, fix.longitude) -
-            fix.accuracyMeters - JUMP_SLACK_METERS
+        val moved = distanceMeters(anchor.latitude, anchor.longitude, fix.latitude, fix.longitude)
+        if (gap > REINITIALIZATION_GAP_SECONDS && gap <= MEDIUM_GAP_SECONDS) {
+            val reported = max(max(anchor.speedMps, fix.speedMps).coerceAtLeast(0.0), MEDIUM_GAP_MIN_SPEED_MPS)
+            val allowed = reported * gap * MEDIUM_GAP_SPEED_FACTOR + anchor.accuracyMeters + fix.accuracyMeters
+            return moved > allowed
+        }
+        val excess = moved - fix.accuracyMeters - JUMP_SLACK_METERS
         return excess > 0.0 && excess / gap > MAX_SPEED
     }
+
 
     private fun acceptReference(fix: LocationFix) {
         lastFix = fix
@@ -446,6 +458,9 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         private const val CHI_SQUARE_GATE = 13.8155
         private const val MAX_SPEED = 220.0 / 3.6
         private const val JUMP_SLACK_METERS = 100.0
+        private const val MEDIUM_GAP_SECONDS = 120.0
+        private const val MEDIUM_GAP_SPEED_FACTOR = 1.25
+        private const val MEDIUM_GAP_MIN_SPEED_MPS = 2.0
         private const val MIN_POSITION_SIGMA_METERS = 3.0
         private const val COARSE_REINIT_SECONDS = 60.0
         private const val NETWORK_SIGMA_METERS = 30.0

@@ -11,6 +11,7 @@ import kotlin.math.*
 
 private const val MAX_POSITION_FIX_AGE_SECONDS = 10.0
 private const val RAW_OBSERVATION_TIME_SKEW_MS = 30_000.0
+private const val MISSING_MOTION_CLEAR_SECONDS = 15.0
 private const val TRACKING_GAP_WARNING_SECONDS = 120.0
 private const val UPLOAD_STALL_WARNING_SECONDS = 120.0
 
@@ -76,6 +77,9 @@ class TrackerBloc(
     private var lastRaw: LocationFix? = null
     private var lastRecorded: TrackEstimate? = null
     private var lastStatisticsPoint: TrackPoint? = null
+    private var lastStatisticsTime: Double? = null
+    private var pendingRouteBreak = false
+    private var stopReacquisition: StopReacquisition? = null
     private val stationaryStatisticsOrigins = mutableMapOf<LocationSource, LocationFix>()
     private val stationaryStatisticsMaxima = mutableMapOf<LocationSource, Double>()
     private var lastPreciseTime = Double.NEGATIVE_INFINITY
@@ -240,6 +244,8 @@ class TrackerBloc(
             lastFlush = Double.NEGATIVE_INFINITY
             filter = TrackingFilter(config)
             stop = StopAnchor(config.maxGnssAccuracyMeters)
+            stopReacquisition = null
+            pendingRouteBreak = lastStatisticsPoint != null
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             clearPark()
@@ -550,6 +556,9 @@ class TrackerBloc(
             lastRaw = null
             lastRecorded = null
             lastStatisticsPoint = null
+            lastStatisticsTime = null
+            pendingRouteBreak = false
+            stopReacquisition = null
             stationaryStatisticsOrigins.clear()
             stationaryStatisticsMaxima.clear()
             lastPreciseTime = Double.NEGATIVE_INFINITY
@@ -611,6 +620,15 @@ class TrackerBloc(
                 else "Coarse fix superseded by recent precise fix")
         }
         if (fix.source != LocationSource.network && guard.suspect(now)) return reject("GNSS time disagrees with server")
+        if (lastRaw?.let { now - it.monotonicSeconds >= TRACKING_GAP_WARNING_SECONDS } == true) {
+            pendingRouteBreak = true
+            if (stop.active && stopReacquisition == null) {
+                stopReacquisition = StopReacquisition()
+                stationaryConfirmed = false
+                movementConfirmed = false
+                confirmedMovementSpeedMps = null
+            }
+        }
         val previousPrediction = state.value.autonomousEstimate?.takeIf { it.source == LocationSource.deadReckoning }
         val controls = controls(now)
         val estimate = filter.fix(fix, controls.first, controls.second, state.value.activity == Activity.IN_VEHICLE,
@@ -636,6 +654,22 @@ class TrackerBloc(
             locationStale = false,
             rejection = null,
         )
+        val reacquisition = stopReacquisition
+        if (reacquisition != null) {
+            if (!reacquisition.observe(fix)) {
+                record(estimate, fix, setOf("positionUnconfirmed", "routeBreak"), force = true)
+                mutableState.value = state.value.copy(locationStale = true)
+                return
+            }
+            stopReacquisition = null
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
+            stationaryStatisticsOrigins.clear()
+            stationaryStatisticsMaxima.clear()
+            clearPark()
+            resetMotionEvidence()
+            sensors.setStationary(false)
+            pendingRouteBreak = true
+        }
         if (state.value.activity == Activity.WALKING && fix.speedMps > 0.7 && fix.bearingDegrees >= 0) {
             freshCompass(now)?.let { compassOffset = wrapRadians((fix.bearingDegrees - it) * RADIANS) / RADIANS }
         }
@@ -737,7 +771,17 @@ class TrackerBloc(
         val now = clock.monotonicSeconds()
         expireCooperative(now)
         val raw = lastRaw
-        if (stop.active) {
+        if (stop.active && raw != null &&
+            now - raw.monotonicSeconds >= TRACKING_GAP_WARNING_SECONDS && stopReacquisition == null) {
+            stopReacquisition = StopReacquisition()
+            pendingRouteBreak = true
+            stationaryConfirmed = false
+            movementConfirmed = false
+            confirmedMovementSpeedMps = null
+        }
+        if (stopReacquisition != null) {
+            mutableState.value = state.value.copy(estimate = null, autonomousEstimate = null)
+        } else if (stop.active) {
             heldEstimate(now)?.let { record(it, raw) }
         } else if (raw != null && now - raw.monotonicSeconds > 2.0 &&
             state.value.activity != Activity.WALKING && state.value.activity != Activity.STILL) {
@@ -758,7 +802,13 @@ class TrackerBloc(
                 predict(now)
             }
         }
-        if (!stop.active && raw != null && now - raw.monotonicSeconds > config.predictionHorizonSeconds) {
+        val missingMotion = motion?.let {
+            now - it.monotonicSeconds !in 0.0..1.0 ||
+                it.longitudinalAcceleration == null || it.yawRateRadians == null
+        } != false
+        if (!stop.active && raw != null &&
+            (now - raw.monotonicSeconds > config.predictionHorizonSeconds ||
+                missingMotion && now - raw.monotonicSeconds > MISSING_MOTION_CLEAR_SECONDS)) {
             val cooperative = freshCooperative(now)
             mutableState.value = state.value.copy(estimate = cooperative, autonomousEstimate = null,
                 rejection = if (cooperative == null) "No reliable position: prediction horizon exceeded" else null)
@@ -780,7 +830,7 @@ class TrackerBloc(
         mutableState.value = state.value.copy(
             flags = flags(now, source),
             statistics = stats,
-            locationStale = lastFixAge >= TRACKING_GAP_WARNING_SECONDS,
+            locationStale = stopReacquisition != null || lastFixAge >= TRACKING_GAP_WARNING_SECONDS,
             uploadStalled = pendingSince?.let { now - it >= UPLOAD_STALL_WARNING_SECONDS } ?: false,
         )
     }
@@ -960,7 +1010,10 @@ class TrackerBloc(
     private fun flags(now: Double, source: LocationSource?): Set<String> = buildSet {
         addAll(guard.flags(now, clock.wallTimeMs(), source != LocationSource.network))
         if (source == LocationSource.network || lastRaw?.source == LocationSource.network) add("networkFallback")
-        if (!stop.active && lastRaw?.let { now - it.monotonicSeconds > config.predictionHorizonSeconds } == true) {
+        if (!stop.active && lastRaw?.let {
+                now - it.monotonicSeconds > config.predictionHorizonSeconds ||
+                    state.value.estimate == null && now - it.monotonicSeconds > MISSING_MOTION_CLEAR_SECONDS
+            } == true) {
             add(if (source == LocationSource.cooperative) "gnssStale" else "positionStale")
         }
         if (source == LocationSource.cooperative) add("cooperative")
@@ -971,7 +1024,12 @@ class TrackerBloc(
         }
     }
 
-    private suspend fun record(estimate: TrackEstimate, raw: LocationFix?, extraFlags: Set<String> = emptySet()) {
+    private suspend fun record(
+        estimate: TrackEstimate,
+        raw: LocationFix?,
+        extraFlags: Set<String> = emptySet(),
+        force: Boolean = false,
+    ) {
         val active = session ?: return
         val now = clock.monotonicSeconds()
         val deviceTimeMs = clock.wallTimeMs()
@@ -989,10 +1047,10 @@ class TrackerBloc(
         }
         val estimateForRecord = recordSpeed?.let { estimate.copy(speedMps = it) } ?: estimate
         val activeFlags = flags(now, estimate.source)
-        mutableState.value = state.value.copy(estimate = estimateForRecord, flags = activeFlags,
+        mutableState.value = state.value.copy(estimate = estimateForRecord, flags = activeFlags + extraFlags,
             autonomousEstimate = if (estimate.source == LocationSource.cooperative)
                 state.value.autonomousEstimate else estimateForRecord)
-        if (!throttle.shouldRecord(estimateForRecord)) return
+        if (!force && !pendingRouteBreak && !throttle.shouldRecord(estimateForRecord, stationary = stationaryConfirmed)) return
         val pointFlags = activeFlags.toMutableSet()
         pointFlags.addAll(extraFlags)
         if (raw != null && currentRaw == null) pointFlags += "rawFixStale"
@@ -1012,10 +1070,17 @@ class TrackerBloc(
             matched.bearingDegrees).all { it.isFinite() } && abs(matched.latitude) <= 90 &&
             abs(matched.longitude) <= 180 && matched.accuracyMeters > 0) { "Invalid map matching result" }
         val previous = lastStatisticsPoint
-        val distance = previous?.let {
+        val routeBreak = previous != null && (
+            pendingRouteBreak || lastStatisticsTime?.let { now - it >= TRACKING_GAP_WARNING_SECONDS } == true ||
+                matched.accuracyMeters > config.maxEstimateAccuracyMeters ||
+                previous.smoothedAccuracyMeters > config.maxEstimateAccuracyMeters ||
+                "positionUnconfirmed" in pointFlags || "positionUnconfirmed" in previous.flags
+            )
+        if (routeBreak) pointFlags += "routeBreak"
+        val distance = previous?.takeUnless { routeBreak }?.let {
             distanceMeters(it.smoothedLatitude, it.smoothedLongitude, matched.latitude, matched.longitude)
-        } ?: 0.0
-        val phantomDistance = if (previous?.source == LocationSource.stationary &&
+        } ?: if (routeBreak) null else 0.0
+        val phantomDistance = if (routeBreak) null else if (previous?.source == LocationSource.stationary &&
             matched.source == LocationSource.stationary
         ) distance else 0.0
         val point = TrackPoint(
@@ -1045,10 +1110,12 @@ class TrackerBloc(
         val stats = state.value.statistics
         mutableState.value = state.value.copy(statistics = stats.copy(
             enqueuedPoints = stats.enqueuedPoints + 1,
-            trackMeters = stats.trackMeters + distance,
-            stationaryTrackMeters = stats.stationaryTrackMeters + phantomDistance,
+            trackMeters = stats.trackMeters + (distance ?: 0.0),
+            stationaryTrackMeters = stats.stationaryTrackMeters + (phantomDistance ?: 0.0),
         ))
         lastStatisticsPoint = point
+        lastStatisticsTime = now
+        pendingRouteBreak = false
         throttle.recorded(matched)
         lastRecorded = matched
         mutableState.value = state.value.copy(queuedPoints = state.value.queuedPoints + 1)

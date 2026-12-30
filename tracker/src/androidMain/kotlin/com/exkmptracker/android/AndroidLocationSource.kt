@@ -35,6 +35,9 @@ internal data class AndroidLocationRequestSpec(
 /** Must stay inside TrackerBloc's -2..10 second fix-age window. */
 internal const val CACHED_FIX_MAX_AGE_MS = 5_000L
 
+/** Network fixes are used only after this long without a GPS or fused fix. */
+internal const val NETWORK_STANDBY_MS = 10_000L
+
 internal fun androidLocationRequestSpec(stationary: Boolean) = AndroidLocationRequestSpec(
     intervalMs = if (stationary) 5_000L else 1_000L,
     maxUpdateAgeMs = CACHED_FIX_MAX_AGE_MS,
@@ -43,11 +46,14 @@ internal fun androidLocationRequestSpec(stationary: Boolean) = AndroidLocationRe
 
 /**
  * One precise location stream. Fused high-accuracy is the primary source.
- * Platform GPS is requested only after fused location fails, and network only when
- * neither precise provider can be started. Passive updates are not used: they repeat
+ * Platform GPS is requested only after fused location fails. Network is a standby
+ * fallback: it starts only after [NETWORK_STANDBY_MS] without a precise fix and stops
+ * again as soon as a precise fix arrives. TrackerBloc also drops network fixes while a
+ * precise fix is recent.
+ * Passive updates are not used: they repeat
  * another app's fix and were previously labelled as an independent fused measurement.
  * Changing the stationary interval replaces the request parameters without removing
- * the callback, so the stream does not go silent and the 15-second estimate horizon
+ * the callback, so the stream does not go silent and the prediction horizon
  * does not clear the map pin.
  */
 class AndroidLocationSource(
@@ -68,6 +74,14 @@ class AndroidLocationSource(
     private var fusedSerial = 0
     private var fusedRequested = false
     private val platformListeners = mutableMapOf<String, LocationListener>()
+    private val networkStandby = Runnable {
+        synchronized(this) {
+            if (closed.get()) return@synchronized
+            val permitted = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+            requestPlatformProvider(LocationManager.NETWORK_PROVIDER, permitted, LocationSource.network, currentInterval())
+        }
+    }
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             result.locations.forEach { emit(it, LocationSource.fused) }
@@ -95,20 +109,40 @@ class AndroidLocationSource(
         }
         val generation = ++requestGeneration
         val interval = currentInterval()
-        if (fine && requestFused(interval, generation)) return
-        if (requestPlatformProvider(LocationManager.GPS_PROVIDER, fine, LocationSource.gps, interval)) return
-        report("No active precise location provider is available; network fixes alone are not a precise fallback", null)
-        requestPlatformProvider(LocationManager.NETWORK_PROVIDER, fine || coarse, LocationSource.network, interval)
+        val preciseStarted = (fine && requestFused(interval, generation)) ||
+            requestPlatformProvider(LocationManager.GPS_PROVIDER, fine, LocationSource.gps, interval)
+        if (preciseStarted) {
+            armNetworkStandby()
+        } else {
+            report("No active precise location provider is available; network fixes are used as fallback", null)
+            requestPlatformProvider(LocationManager.NETWORK_PROVIDER, fine || coarse, LocationSource.network, interval)
+        }
+    }
+
+    private fun armNetworkStandby() {
+        handler.removeCallbacks(networkStandby)
+        handler.postDelayed(networkStandby, NETWORK_STANDBY_MS)
+    }
+
+    /** Called for every precise fix: network standby ends and the fallback listener is removed. */
+    @Synchronized
+    private fun onPreciseFix() {
+        if (closed.get()) return
+        platformListeners.remove(LocationManager.NETWORK_PROVIDER)?.let { listener ->
+            try {
+                locationManager.removeUpdates(listener)
+            } catch (error: Exception) {
+                report("Unable to stop network location updates", error)
+            }
+        }
+        armNetworkStandby()
     }
 
     @SuppressLint("MissingPermission")
     private fun retarget() {
         if (closed.get()) return
         val interval = currentInterval()
-        if (fusedRequested) {
-            requestFused(interval, requestGeneration)
-            return
-        }
+        if (fusedRequested) requestFused(interval, requestGeneration)
         platformListeners.keys.toList().forEach { provider ->
             val source = if (provider == LocationManager.GPS_PROVIDER) LocationSource.gps else LocationSource.network
             requestPlatformProvider(provider, allowed = true, source = source, intervalMs = interval)
@@ -137,13 +171,7 @@ class AndroidLocationSource(
                         val interval = currentInterval()
                         val fine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                         if (!requestPlatformProvider(LocationManager.GPS_PROVIDER, fine, LocationSource.gps, interval)) {
-                            report("No active precise location provider is available; network fixes alone are not a precise fallback", it)
-                            requestPlatformProvider(
-                                LocationManager.NETWORK_PROVIDER,
-                                fine || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
-                                LocationSource.network,
-                                interval,
-                            )
+                            report("No active precise location provider is available; network fallback waits for standby", it)
                         }
                     }
                 }
@@ -201,6 +229,7 @@ class AndroidLocationSource(
     @Synchronized
     private fun stopUpdates() {
         requestGeneration++
+        handler.removeCallbacks(networkStandby)
         if (fusedRequested) {
             fused.removeLocationUpdates(fusedCallback)
                 .addOnFailureListener { report("Unable to stop fused location updates", it) }
@@ -218,6 +247,7 @@ class AndroidLocationSource(
 
     private fun emit(location: Location, source: LocationSource) {
         if (closed.get()) return
+        if (source != LocationSource.network) onPreciseFix()
         val fix = LocationFix(
             latitude = location.latitude,
             longitude = location.longitude,

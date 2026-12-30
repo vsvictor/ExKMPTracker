@@ -52,7 +52,7 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
   Active native IMU requests target 50 Hz. The filter integrates timestamped control
   history between location fixes instead of applying the last sample to the whole
   interval; controls expire after one second without a fresh sample.
-- Predictions stop at 15 seconds since the last real fix or uncertainty > 100 m.
+- Predictions stop at 180 seconds since the last real fix or uncertainty > 100 m, whichever comes first.
   Missing/stale IMU falls back to constant velocity **with an `imuUnavailable`
   flag**, not invented acceleration.
   Quiet-motion magnitude remains usable without course calibration; unavailable

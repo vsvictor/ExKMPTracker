@@ -2,6 +2,11 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.25
+
+- Extend the maximum prediction horizon to 180 seconds while retaining the uncertainty
+  limit, fresh IMU requirements, and existing 15-second fix reinitialization safeguard.
+
 ## 1.1.24
 
 - Doppler speed only influences the filter when its reported accuracy is

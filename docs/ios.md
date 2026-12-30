@@ -211,7 +211,7 @@ its own product policy permits restoration.
   `IosTrafficCounter` throws `UnsupportedOperationException` rather than returning invented
   zeroes.
 - `TrackerClock` monotonic time is Darwin `clock_gettime(CLOCK_MONOTONIC_RAW)`, which keeps
-  advancing while the device sleeps and is not affected by wall-clock changes, so 15 s
+  advancing while the device sleeps and is not affected by wall-clock changes, so predictions up to 180 s
   predictions and 300 s references expire across suspension. Wall time comes from `NSDate`.
   CoreMotion timestamps use sleep-excluding uptime; their age relative to
   `NSProcessInfo.systemUptime` is converted into the monotonic domain, samples older than one

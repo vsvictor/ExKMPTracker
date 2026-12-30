@@ -400,13 +400,19 @@ Queued point contents:
 | `source` | `fused` / `gps` / `network` / `deadReckoning` / `stationary` / `cooperative` |
 | `isMock` | Mock flag of the last trusted fix |
 | `flags` | Active trust flags (`deviceTimeMismatch`, `gnssTimeUnverified`, `networkFallback`, `suspectedInterference`, …) |
-| `trackIncrementMeters` | Smoothed distance from the preceding newly queued point; zero for the first point in a runtime |
-| `phantomIncrementMeters` | `trackIncrementMeters` only when this and the preceding point are both stationary; otherwise zero |
+| `trackIncrementMeters` | Smoothed distance from the preceding newly queued point; zero for the first point in a runtime, omitted across an unknown segment |
+| `phantomIncrementMeters` | `trackIncrementMeters` only when this and the preceding point are both stationary; otherwise zero, or omitted across an unknown segment |
 
-Both increment fields are omitted from serialized legacy points when null. The
-current runtime writes them on each newly recorded point, including zero on the
-first point. A server must accept these fields before clients that send them are
-deployed.
+After 120 seconds without a position, an old stationary anchor is no longer
+published. The tracker records accepted fixes during reacquisition with
+`positionUnconfirmed` and `routeBreak` until three distinct, plausible precise
+observations spanning at least two seconds confirm the new position. These
+observations are retained but are not connected or counted as distance. The
+tracker also marks `routeBreak` when recorded points are at least 120 seconds
+apart or either position exceeds the configured maximum estimate uncertainty.
+Unknown increments are omitted, not represented as a zero-distance journey.
+The total distance covers only recorded segments and excludes unknown travel.
+The existing FIFO queue and location/upload health alerts continue to operate.
 
 `TrackerState.statistics` provides source acquisition and rejection counts,
 `enqueuedPoints`, total `trackMeters`, stationary-only `stationaryTrackMeters`,
@@ -450,14 +456,14 @@ contract is described in [algorithm.md](algorithm.md) and [coopnav.md](coopnav.m
 | Constant | Value | Where |
 |---|---|---|
 | GNSS/fused accuracy gate | 65 m | `maxGnssAccuracyMeters` |
-| Network accuracy gate | 150 m | `maxNetworkAccuracyMeters` |
+| Network accuracy gate | 50 m | `maxNetworkAccuracyMeters` |
 | Position σ floor | 3 m | `positionVariance` |
 | C/N0 full trust / triple sigma | ≥ 32 / ≤ 20 dB-Hz, linear between | `weakCn0SigmaScale` |
 | Satellites in that C/N0 mean | ≥ 4 used in the fix | `strongCn0FromUsed` |
 | Extra network σ | 30 m in quadrature | `positionVariance` |
 | Tangent-plane recenter | 2 km | `recenterTangentPlane` |
 | Prediction quality limit | 100 m | `maxEstimateAccuracyMeters` |
-| Prediction horizon | 15 s | `fix` / `predict` / `pedestrianSteps` |
+| Prediction horizon | 180 s | `predict` / `pedestrianSteps`; fix reinitialization remains at 15 s |
 | 68% ↔ variance factor | 2.27886856637673 | `CHI_68` |
 | Outlier gate (χ²₂, 99.9%) | 13.8155 | `CHI_SQUARE_GATE` |
 | χ² cluster radius | max(40 m, 2 × accuracy), 3 fixes | `noteRejectedCluster` |

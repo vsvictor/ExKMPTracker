@@ -112,12 +112,12 @@ class TrackerBlocTests {
         f.bloc.dispatch(TrackerEvent.Start(session))
         f.fix()
         runCurrent()
-        f.clock.now = 121.0
-        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.002, 30.0, 5.0, 121_000, 121.0,
+        f.clock.now = 120.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.002, 30.0, 5.0, 120_000, 120.0,
             LocationSource.gps, 8.0, 0.0)))
         runCurrent()
-        f.clock.now = 241.0
-        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.004, 30.0, 5.0, 241_000, 241.0,
+        f.clock.now = 239.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.004, 30.0, 5.0, 239_000, 239.0,
             LocationSource.gps, 8.0, 0.0)))
         runCurrent()
         val original = f.queue.peek(session.identity, 100)
@@ -400,6 +400,61 @@ class TrackerBlocTests {
         assertNull(point.rawAccuracyMeters)
         assertEquals(point.deviceTimeMs, point.observedAtMs)
         assertContains(point.flags, "rawFixStale")
+    }
+
+    @Test fun expiredStopReacquiresWithoutConnectingOrCountingTheMissingRoute() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(stationaryIntervalSeconds = 5.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+        assertEquals(Activity.STILL, f.bloc.state.value.activity)
+
+        f.clock.now = 121.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertNull(f.bloc.state.value.estimate)
+        assertTrue(f.bloc.state.value.locationStale)
+        val beforeRecovery = f.transport.batches.flatten().size + f.queue.peek(session.identity, 100).size
+        f.clock.now = 122.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertEquals(beforeRecovery, f.transport.batches.flatten().size + f.queue.peek(session.identity, 100).size)
+
+        for (second in 123..125) {
+            f.clock.now = second.toDouble()
+            f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+                50.03, 30.0, 3.0, second * 1000L, second.toDouble(),
+                LocationSource.gps, 0.0, 0.0,
+            )))
+            runCurrent()
+        }
+        val points = f.transport.batches.flatten() + f.queue.peek(session.identity, 100)
+        val recovered = points.takeLast(3)
+        assertEquals(3, recovered.size)
+        assertTrue(recovered.take(2).all { "positionUnconfirmed" in it.flags && "routeBreak" in it.flags })
+        assertTrue(recovered.all { it.trackIncrementMeters == null && "routeBreak" in it.flags })
+        assertTrue(recovered.all { it.smoothedLatitude > 50.02 })
+        assertFalse("positionUnconfirmed" in recovered.last().flags)
+        assertFalse(f.bloc.state.value.locationStale)
+        assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
+    }
+
+    @Test fun twoMinuteGapStartsAnUnknownSegmentWithoutDiscardingTheFix() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 121.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.002, 30.0, 5.0, 121_000L, 121.0, LocationSource.gps, 8.0, 0.0,
+        )))
+        runCurrent()
+        val points = f.queue.peek(session.identity, 100)
+        assertEquals(2, points.size)
+        assertContains(points.last().flags, "routeBreak")
+        assertNull(points.last().trackIncrementMeters)
+        assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
     }
 
     @Test fun rawObservationTimestampIsRebasedWhenItDisagreesWithMonotonicTime() = runTest {
@@ -698,6 +753,33 @@ class TrackerBlocTests {
         assertEquals(LocationSource.gps, f.bloc.state.value.estimate?.source)
         assertEquals(1, f.transport.batches.flatten().size)
         assertTrue(f.transport.batches.flatten().none { it.source == LocationSource.deadReckoning })
+    }
+
+    @Test fun predictionContinuesBeyondOldHorizonWithFreshMotion() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(maxEstimateAccuracyMeters = 1_000_000.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0, 1000, 1.0,
+            LocationSource.gps, 12.0, 0.0, speedAccuracyMps = 0.1)))
+        runCurrent()
+        for (second in 2..61) {
+            f.clock.now = second.toDouble()
+            f.bloc.dispatch(TrackerEvent.Motion(MotionSample(f.clock.now, 0.0, 0.0, 0.3)))
+            f.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+        assertEquals(LocationSource.deadReckoning, f.bloc.state.value.estimate?.source)
+        assertTrue(f.bloc.state.value.statistics.enqueuedPoints > 1)
+    }
+
+    @Test fun missingMotionStillClearsAnOldEstimate() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 17.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertNull(f.bloc.state.value.estimate)
     }
 
     @Test fun gentleDrivingTurnCannotBeLearnedAsGyroBias() = runTest {

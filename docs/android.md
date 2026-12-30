@@ -157,7 +157,8 @@ manually for the deployed device and Android/One UI/MIUI/HyperOS version; menu n
   high-accuracy watchdog so a real departure can release the stop anchor. Switching that
   interval does not remove the location callback. The first fused result is not withheld
   until a precise solution; a cached fix at most 5 seconds old may be delivered. A real
-  outage still clears the estimate after 15 seconds, which hides the map pin. A low-rate accelerometer and
+  outage clears the estimate after at most 180 seconds, or sooner if prediction uncertainty
+  exceeds its limit, which hides the map pin. A low-rate accelerometer and
   a hardware significant-motion trigger are retained where available; three acceleration samples
   over 0.8 m/s² wake precise motion sensing. Wake detection subtracts the last trusted gravity
   vector and adjusts that baseline only below 0.2 m/s². Hardware support and sample cadence vary by device.
@@ -173,7 +174,9 @@ manually for the deployed device and Android/One UI/MIUI/HyperOS version; menu n
   and GPS-minus-UTC leap offset; otherwise `utcTimeMs` remains `null` (unverified). GNSS raw
   measurements are not available on every device.
 - The shared core ignores IMU samples older than one second and expires a position estimate after
-  its 15-second prediction horizon; Android monotonic timestamps are preserved for those checks.
+  its 180-second prediction horizon or sooner when uncertainty exceeds the limit; Android monotonic timestamps are preserved for those checks.
+  Without fresh acceleration and yaw-rate data, predictions are withheld and an old estimate
+  is cleared after 15 seconds without an accepted fix.
 - `EncryptedTrackQueue` stores AES-GCM encrypted serialized points in SQLCipher with
   `PRAGMA synchronous=FULL`. An Android Keystore
   HMAC key creates a stable opaque partition from length-prefixed identity fields; row

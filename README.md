@@ -1,4 +1,4 @@
-# ExKMPTracker 1.1.24
+# ExKMPTracker 1.1.25
 
 [Українська](README.uk.md)
 
@@ -132,7 +132,7 @@ background longevity need reference-route and real-device evaluation.
 
 There is **no guaranteed metre-level accuracy** in poor satellite visibility,
 urban canyons, spoofing or long tunnels. The tracker exposes uncertainty,
-rejects poor inputs and stops predictions after 15 seconds or 100 m
+rejects poor inputs and stops predictions after 180 seconds or 100 m
 uncertainty. A filter cannot create missing GNSS information. Road snapping
 and RTK corrections are not enabled.
 

@@ -42,7 +42,7 @@ class CooperativeTests {
     }
 
     @Test fun freshDonorsSustainIndependentNavigationBeyondGnssHorizonWithErrorFloor() {
-        val filter = TrackingFilter()
+        val filter = TrackingFilter(TrackerConfig(predictionHorizonSeconds = 15.0))
         filter.fix(fix())
         var estimate: TrackEstimate? = null
         repeat(400) { index ->

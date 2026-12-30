@@ -19,8 +19,8 @@ class TrackingFilterTests {
     @Test fun sourceSpecificAccuracyThresholdsAreInclusive() {
         assertNotNull(TrackingFilter().fix(fix(accuracy = 65.0)))
         assertNull(TrackingFilter().fix(fix(accuracy = 65.001)))
-        assertNotNull(TrackingFilter().fix(fix(accuracy = 150.0, source = LocationSource.network)))
-        assertNull(TrackingFilter().fix(fix(accuracy = 150.001, source = LocationSource.network)))
+        assertNotNull(TrackingFilter().fix(fix(accuracy = 50.0, source = LocationSource.network)))
+        assertNull(TrackingFilter().fix(fix(accuracy = 50.001, source = LocationSource.network)))
     }
 
     @Test fun positionSigmaHasFloorAndNetworkIsWidened() {
@@ -169,6 +169,34 @@ class TrackingFilterTests {
         assertEquals(50.0001, kept.latitude, 1e-6)
     }
 
+    @Test fun parkedFilterRejectsAFusedTeleportBeyondItsAccuracy() {
+        val filter = TrackingFilter()
+        for (t in 1..10) assertNotNull(filter.fix(fix(time = t.toDouble(), accuracy = 9.0)))
+        assertNull(filter.fix(fix(time = 14.0, lat = 50.0 + 195.0 / 111_320.0, accuracy = 9.7,
+            speed = 4.28, source = LocationSource.fused)))
+        assertNotNull(filter.rejection)
+    }
+
+    @Test fun recordedFusedSequenceFrom29DecemberIsNotAccepted() {
+        val samples = listOf(
+            doubleArrayOf(0.0, 50.507948, 30.428040, 8.1, 5.26), doubleArrayOf(4.0, 50.507961, 30.428099, 8.7, 11.05),
+            doubleArrayOf(7.0, 50.507934, 30.427742, 8.1, 11.05), doubleArrayOf(8.0, 50.507927, 30.427649, 7.4, 4.23),
+            doubleArrayOf(24.0, 50.507822, 30.427372, 4.2, 3.41), doubleArrayOf(92.0, 50.508085, 30.427056, 9.5, 7.06),
+            doubleArrayOf(96.0, 50.508085, 30.427249, 9.6, 7.06), doubleArrayOf(105.0, 50.508146, 30.427945, 10.0, 4.28),
+            doubleArrayOf(114.0, 50.508198, 30.428665, 9.7, 4.28), doubleArrayOf(142.0, 50.508185, 30.431432, 9.7, 4.28),
+            doubleArrayOf(147.0, 50.508127, 30.429171, 12.9, 4.28), doubleArrayOf(169.0, 50.508117, 30.430991, 10.9, 4.28),
+            doubleArrayOf(177.0, 50.508144, 30.430582, 8.7, 4.28), doubleArrayOf(178.0, 50.508155, 30.430527, 8.8, 4.28),
+            doubleArrayOf(182.0, 50.508154, 30.430164, 9.0, 4.28), doubleArrayOf(186.0, 50.508164, 30.429890, 9.1, 4.28),
+        )
+        val filter = TrackingFilter()
+        val accepted = mutableListOf<Int>()
+        samples.forEachIndexed { i, s ->
+            val t = 100.0 + s[0]
+            if (filter.fix(fix(time = t, lat = s[1], lon = s[2], accuracy = s[3], speed = s[4], source = LocationSource.fused)) != null) accepted += i
+        }
+        assertFalse(9 in accepted, "accepted=$accepted")
+    }
+
     @Test fun coarseFixStillAllowsAPlausibleNextPreciseFix() {
         val filter = TrackingFilter()
         assertNull(filter.fix(fix(time = 1.0, accuracy = 100.0, source = LocationSource.fused)))
@@ -211,11 +239,11 @@ class TrackingFilterTests {
     }
 
     @Test fun predictionHorizonIsMeasuredFromLastRealFix() {
-        val filter = TrackingFilter()
+        val filter = TrackingFilter(TrackerConfig(maxEstimateAccuracyMeters = 1_000_000.0))
         filter.fix(fix())
         assertNotNull(filter.predict(4.0, 0.0, 0.0))
-        assertNotNull(filter.predict(16.0, 0.0, 0.0))
-        assertNull(filter.predict(16.001, 0.0, 0.0))
+        assertNotNull(filter.predict(181.0, 0.0, 0.0))
+        assertNull(filter.predict(181.001, 0.0, 0.0))
     }
 
     @Test fun predictionsOver100MetersUncertaintyAreWithheld() {
@@ -231,7 +259,7 @@ class TrackingFilterTests {
         val result = assertNotNull(filter.pedestrianSteps(2.0, 10, 90.0))
         assertEquals(7.5, distanceMeters(50.0, 30.0, result.latitude, result.longitude), 0.001)
         assertEquals(0.0, result.speedMps)
-        assertNull(filter.pedestrianSteps(17.0, 1, 0.0))
+        assertNull(filter.pedestrianSteps(181.001, 1, 0.0))
     }
 
     @Test fun invalidDopplerAccuraciesFallBackWithoutRejectingFix() {
@@ -299,6 +327,13 @@ class TrackThrottleTests {
         time: Double = 1.0, lat: Double = 50.0, heading: Double = 0.0, speed: Double = 0.0,
         accuracy: Double = 5.0, source: LocationSource = LocationSource.gps,
     ) = TrackEstimate(lat, 30.0, accuracy, speed, heading, time, source)
+
+    @Test fun confirmedStandstillRejectsJumpsBeyondFixError() {
+        val throttle = TrackThrottle()
+        throttle.recorded(point(accuracy = 5.0))
+        assertFalse(throttle.shouldRecord(point(time = 40.0, lat = 50.001, accuracy = 5.0), stationary = true))
+        assertTrue(throttle.shouldRecord(point(time = 40.0, lat = 50.001, accuracy = 5.0)))
+    }
 
     @Test fun throttleCommitsOnlyWhenRecordedIsCalled() {
         val throttle = TrackThrottle()
@@ -395,6 +430,35 @@ class TrackThrottleTests {
         assertEquals(5.0, debug.flushIntervalSeconds(0.0, stationary = true))
         assertEquals(30.0, debug.flushIntervalSeconds(0.0, stationary = false))
         assertFailsWith<IllegalArgumentException> { TrackerConfig(stationaryIntervalSeconds = 0.0) }
+    }
+}
+
+class StopReacquisitionTests {
+    private fun fix(time: Double, latitude: Double = 50.0, observedAtMs: Long = (time * 1000).toLong()) =
+        LocationFix(latitude, 30.0, 5.0, observedAtMs, time, LocationSource.gps, 0.0)
+
+    @Test fun requiresDistinctConsistentFreshObservations() {
+        val recovery = StopReacquisition()
+        assertFalse(recovery.observe(fix(1.0)))
+        assertFalse(recovery.observe(fix(2.0, observedAtMs = 1_000)))
+        assertFalse(recovery.observe(fix(2.0)))
+        assertTrue(recovery.observe(fix(3.0)))
+    }
+
+    @Test fun implausibleSpikeDoesNotConfirmASeparateCluster() {
+        val recovery = StopReacquisition()
+        assertFalse(recovery.observe(fix(1.0, latitude = 51.0)))
+        assertFalse(recovery.observe(fix(2.0)))
+        assertFalse(recovery.observe(fix(3.0)))
+        assertTrue(recovery.observe(fix(4.0)))
+    }
+
+    @Test fun highFrequencyFixesCanConfirmAfterTheMinimumSpan() {
+        val recovery = StopReacquisition()
+        for (index in 0..7) {
+            assertFalse(recovery.observe(fix(1.0 + index * 0.25)))
+        }
+        assertTrue(recovery.observe(fix(3.0)))
     }
 }
 
