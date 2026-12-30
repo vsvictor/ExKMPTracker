@@ -2,6 +2,13 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.26
+
+- Slow GNSS fixes are recorded more densely; slow turns are recorded from 8 m.
+- Anchor is released after two consecutive steps inside the cluster.
+- Three agreeing fixes no longer force the filter; network fixes no longer pull the average.
+- Course updates from 0.3 m/s after an 8 m shift.
+
 ## 1.1.25
 
 - Extend the maximum prediction horizon to 180 seconds while retaining the uncertainty
