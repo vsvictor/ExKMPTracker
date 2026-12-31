@@ -2,6 +2,10 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.28
+
+- Filter is not shifted while interference persists; IMU gaps do not cut prediction; stationary course is not updated from zero speed; the quiet return closes through one path; body speed is held and gaps are closed.
+
 ## 1.1.27
 
 - Legitimate chord is computed from the anchor; rejected fixes are recorded; quiet stream is refreshed.
