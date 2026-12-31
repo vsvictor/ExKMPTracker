@@ -958,7 +958,7 @@ class TrackerBloc(
         val constantSpeedHole = !fresh && age > 1.0 && gap > 2.0 && gap < MISSING_MOTION_CLEAR_SECONDS
         if (!fresh && !constantSpeedHole) return
         val acceleration = if (constantSpeedHole) 0.0 else sample.longitudinalAcceleration ?: 0.0
-        val yawRate = if (constantSpeedHole) 0.0 else (sample.yawRateRadians ?: 0.0) - gyroBias
+        val yawRate = if (constantSpeedHole) 0.0 else (sample.yawRateRadians?.minus(gyroBias) ?: 0.0)
         val estimate = filter.predict(now, acceleration, yawRate,
             state.value.activity == Activity.IN_VEHICLE)
         if (estimate == null) {
