@@ -422,6 +422,14 @@ with `positionUnconfirmed`: speed stays inside 0..220 km/h, mileage does not
 grow, and the reason is logged once per change without coordinates. If the
 throttle records nothing, one fallback mark remains after 180 s. Unknown
 increments are omitted, not represented as a zero-distance journey.
+A GNSS gap measures mileage from along-body speed when that speed is finite and
+not above 220 km/h; otherwise it keeps the last accepted precise gps or fused
+speed. Phone longitudinal acceleration is not integrated into that mileage.
+Course for this coast after GNSS loss is trusted only when a segment of two
+precise gps or fused fixes agrees with the yaw-rate integral within 0.5 rad.
+The gap journal does not enter the queue until a trusted precise fix closes
+that gap. The journal path and the full chord of the same gap are not counted
+together.
 The total distance covers only recorded segments and excludes unknown travel.
 The existing FIFO queue and location/upload health alerts continue to operate.
 

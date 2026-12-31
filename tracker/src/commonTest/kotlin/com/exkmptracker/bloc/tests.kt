@@ -65,7 +65,37 @@ class TrackerBlocTests {
             bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0,
                 (time * 1000).toLong(), time, source, 0.0, 0.0)))
         }
+        fun gps(time: Double, lat: Double, lon: Double, speed: Double, heading: Double = 0.0,
+            source: LocationSource = LocationSource.gps,
+        ) {
+            clock.now = time
+            bloc.dispatch(TrackerEvent.Position(LocationFix(
+                lat, lon, 5.0, (time * 1000).toLong(), time, source, speed, heading,
+                speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0,
+            )))
+        }
+        fun sample(time: Double, yaw: Double, along: Double? = null) {
+            clock.now = time
+            bloc.dispatch(TrackerEvent.Motion(MotionSample(
+                time, 0.0, yaw, 0.3, alongTrackSpeedMps = along,
+            )))
+        }
     }
+
+    private fun northOf(lat: Double, meters: Double) =
+        lat + meters / com.exkmptracker.filter.EARTH_RADIUS_METERS / com.exkmptracker.filter.RADIANS
+
+    private fun eastOf(lat: Double, lon: Double, meters: Double) =
+        lon + meters / (com.exkmptracker.filter.EARTH_RADIUS_METERS *
+            kotlin.math.cos(lat * com.exkmptracker.filter.RADIANS).coerceAtLeast(1e-8)) /
+            com.exkmptracker.filter.RADIANS
+
+    private fun courseDelta(from: Double, to: Double): Double {
+        val turn = kotlin.math.abs(to - from) % 360.0
+        return kotlin.math.min(turn, 360.0 - turn)
+    }
+
+    private suspend fun Fixture.points() = transport.batches.flatten() + queue.peek(session.identity, 200)
 
     @Test fun sensorsDoNotRecordBeforeConfirmedSession() = runTest {
         val f = Fixture(backgroundScope)
@@ -1138,5 +1168,217 @@ class TrackerBlocTests {
         f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
         runCurrent()
         assertEquals(Activity.STILL, f.bloc.state.value.activity)
+    }
+
+    @Test fun coastYawOffsetFollowsTheGnssCourse() = runTest {
+        val trusted = Fixture(backgroundScope)
+        trusted.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        trusted.gps(1.0, 50.0, 30.0, 8.0)
+        runCurrent()
+        trusted.sample(1.0, 0.15)
+        runCurrent()
+        var yawTime = 1.5
+        while (yawTime < 3.0) {
+            trusted.sample(yawTime, 0.15)
+            runCurrent()
+            yawTime += 0.5
+        }
+        trusted.sample(3.0, 0.15)
+        runCurrent()
+        trusted.gps(3.0, northOf(50.0, 16.0), 30.0, 8.0)
+        runCurrent()
+        assertEquals(2, trusted.bloc.state.value.acceptedFixes)
+        for (step in 1..20) {
+            trusted.sample(3.0 + step, 0.0)
+            trusted.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+        val bearing = assertNotNull(trusted.bloc.state.value.estimate).bearingDegrees
+        assertTrue(courseDelta(bearing, 0.0) < 1.0)
+        assertTrue(courseDelta(bearing, 0.3 * 180.0 / kotlin.math.PI) > 10.0)
+
+        val shortPath = Fixture(backgroundScope)
+        shortPath.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        shortPath.gps(1.0, 50.0, 30.0, 8.0)
+        runCurrent()
+        shortPath.sample(1.0, 0.15)
+        runCurrent()
+        shortPath.sample(3.0, 0.15)
+        runCurrent()
+        shortPath.gps(3.0, northOf(50.0, 5.0), 30.0, 8.0)
+        runCurrent()
+        assertEquals(1, addedOnClose(shortPath, 3.0, northOf(50.0, 5.0), 30.0))
+
+        val slow = Fixture(backgroundScope)
+        slow.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        slow.gps(1.0, 50.0, 30.0, 0.2)
+        runCurrent()
+        slow.sample(1.0, 0.0075)
+        runCurrent()
+        slow.sample(41.0, 0.0075)
+        runCurrent()
+        val slowLat = northOf(50.0, 8.0)
+        slow.gps(41.0, slowLat, 30.0, 0.2)
+        runCurrent()
+        assertEquals(1, addedOnClose(slow, 41.0, slowLat, 30.0))
+
+        val network = Fixture(backgroundScope)
+        network.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        network.gps(1.0, 50.0, 30.0, 8.0)
+        runCurrent()
+        network.sample(1.0, 0.15)
+        runCurrent()
+        network.sample(12.0, 0.15)
+        runCurrent()
+        network.gps(12.0, northOf(50.0, 16.0), 30.0, 8.0, source = LocationSource.network)
+        runCurrent()
+        assertEquals(1, network.bloc.state.value.acceptedFixes)
+        assertEquals(1, addedOnClose(network, 12.0, northOf(50.0, 16.0), 30.0))
+
+        val anchored = Fixture(backgroundScope)
+        anchored.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        anchored.gps(1.0, 50.0, 30.0, 0.0)
+        runCurrent()
+        anchored.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+        assertEquals(Activity.STILL, anchored.bloc.state.value.activity)
+        anchored.sample(2.0, 0.012)
+        runCurrent()
+        anchored.gps(10.0, northOf(50.0, 4.0), 30.0, 0.4)
+        runCurrent()
+        anchored.sample(20.0, 0.012)
+        runCurrent()
+        anchored.gps(35.0, northOf(50.0, 12.0), 30.0, 0.4)
+        runCurrent()
+        val held = assertNotNull(anchored.bloc.state.value.estimate)
+        assertEquals(LocationSource.stationary, held.source)
+        assertTrue(courseDelta(held.bearingDegrees, 0.0) < 1.0)
+    }
+
+    @Test fun closedGapWritesTheCoastOnce() = runTest {
+        val (f, origin, start) = trustSegment()
+        coast(f, start, 20, null)
+        assertTrue(f.points().none { it.source == LocationSource.deadReckoning })
+        val endLat = northOf(origin.latitude, 160.0)
+        // predict() already advanced the filter to start+20; a fix at that instant is non-monotonic.
+        f.gps(start + 20.05, endLat, origin.longitude, 8.0)
+        runCurrent()
+        val points = f.points()
+        val journal = points.filter { it.source == LocationSource.deadReckoning }
+        val summed = journal.sumOf { it.trackIncrementMeters ?: 0.0 }
+        assertTrue(summed in 155.0..165.0)
+        val closing = points.last()
+        assertEquals(LocationSource.gps, closing.source)
+        assertTrue((closing.trackIncrementMeters ?: 99.0) < 5.0)
+        assertTrue(journal.none { "routeBreak" in it.flags })
+        assertFalse("routeBreak" in closing.flags)
+        assertEquals(f.bloc.state.value.statistics.trackMeters, points.sumOf { it.trackIncrementMeters ?: 0.0 }, 1.0)
+    }
+
+    @Test fun disagreedGapKeepsTheLegalChord() = runTest {
+        val (f, origin, start) = trustSegment()
+        coast(f, start, 20, null)
+        val north = northOf(origin.latitude, 160.0)
+        f.gps(start + 20.05, north, eastOf(north, origin.longitude, 160.0), 12.0)
+        runCurrent()
+        val points = f.points()
+        assertTrue(points.none { it.source == LocationSource.deadReckoning })
+        val closing = points.last()
+        val increment = assertNotNull(closing.trackIncrementMeters)
+        assertTrue(increment in 220.0..235.0)
+        assertFalse("routeBreak" in closing.flags)
+        assertEquals(f.bloc.state.value.statistics.trackMeters, points.sumOf { it.trackIncrementMeters ?: 0.0 }, 1.0)
+    }
+
+    @Test fun hostSpeedReplacesTheHeldGnssSpeed() = runTest {
+        assertTrue(coastLength(4.0, 80.0) in 75.0..85.0)
+        assertTrue(coastLength(-1.0, 160.0) in 155.0..165.0)
+        assertTrue(coastLength(80.0, 160.0) in 155.0..165.0)
+    }
+
+    @Test fun untrustedGapDoesNotFlushTheJournal() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.gps(1.0, 50.0, 30.0, 8.0)
+        runCurrent()
+        coast(f, 1.0, 20, null)
+        val before = f.points().size
+        f.gps(21.05, northOf(50.0, 160.0), 30.0, 8.0)
+        runCurrent()
+        val points = f.points()
+        assertEquals(before + 1, points.size)
+        val closing = points.last()
+        val previous = points[points.lastIndex - 1]
+        val chord = com.exkmptracker.filter.distanceMeters(
+            previous.smoothedLatitude, previous.smoothedLongitude, closing.smoothedLatitude, closing.smoothedLongitude,
+        )
+        assertEquals(chord, assertNotNull(closing.trackIncrementMeters), 1.0)
+        assertFalse("routeBreak" in closing.flags)
+    }
+
+    @Test fun interferenceFlagDoesNotCloseTheJournal() = runTest {
+        val (f, origin, start) = trustSegment()
+        coast(f, start, 20, null)
+        val before = f.points().size
+        f.clock.now = start + 19.4
+        f.bloc.dispatch(TrackerEvent.Gnss(GnssEvidence(start + 19.4, 1_000.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        f.clock.now = start + 19.8
+        f.bloc.dispatch(TrackerEvent.Gnss(GnssEvidence(start + 19.8, 1_000.0, meanAgcDb = 30.0, meanCn0DbHz = 20.0)))
+        runCurrent()
+        f.gps(start + 20.05, northOf(origin.latitude, 160.0), origin.longitude, 8.0)
+        runCurrent()
+        val points = f.points()
+        assertEquals(before + 1, points.size)
+        assertTrue(points.none { it.source == LocationSource.deadReckoning })
+        val closing = points.last()
+        assertTrue((closing.trackIncrementMeters ?: 0.0) > 100.0)
+        assertTrue("suspectedInterference" in closing.flags)
+    }
+
+    private suspend fun TestScope.trustSegment(): Triple<Fixture, TrackEstimate, Double> {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        f.gps(10.0, 50.0, 30.0, 8.0)
+        runCurrent()
+        f.sample(10.0, 0.0)
+        runCurrent()
+        f.sample(12.0, 0.0)
+        runCurrent()
+        f.gps(13.75, northOf(50.0, 30.0), 30.0, 8.0)
+        runCurrent()
+        assertEquals(2, f.bloc.state.value.acceptedFixes)
+        return Triple(f, assertNotNull(f.bloc.state.value.estimate), 13.75)
+    }
+
+    private suspend fun TestScope.coast(f: Fixture, start: Double, seconds: Int, along: Double?) {
+        for (step in 1..seconds) {
+            f.sample(start + step, 0.0, along)
+            f.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+    }
+
+    private suspend fun TestScope.coastLength(along: Double, northMeters: Double): Double {
+        val (f, origin, start) = trustSegment()
+        coast(f, start, 20, along)
+        f.gps(start + 20.05, northOf(origin.latitude, northMeters), origin.longitude, 8.0)
+        runCurrent()
+        return f.points().filter { it.source == LocationSource.deadReckoning }
+            .sumOf { it.trackIncrementMeters ?: 0.0 }
+    }
+
+    /** Points added when a later precise fix closes a gap that must not flush a journal. */
+    private suspend fun TestScope.addedOnClose(f: Fixture, start: Double, lat: Double, lon: Double): Int {
+        coast(f, start, 10, null)
+        val before = f.points().size
+        f.gps(start + 12.0, northOf(lat, 20.0), lon, 8.0)
+        runCurrent()
+        return f.points().size - before
     }
 }

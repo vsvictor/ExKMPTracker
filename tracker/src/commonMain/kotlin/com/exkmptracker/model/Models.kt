@@ -86,6 +86,8 @@ data class MotionSample(
     val linearAccelerationMagnitude: Double,
     val pressureHpa: Double? = null,
     val compassDegrees: Double? = null,
+    /** Metres per second along the vehicle, when the host has one. Null leaves the last precise speed. */
+    val alongTrackSpeedMps: Double? = null,
 )
 
 data class GnssEvidence(

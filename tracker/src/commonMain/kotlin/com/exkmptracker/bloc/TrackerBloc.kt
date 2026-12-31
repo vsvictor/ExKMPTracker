@@ -15,6 +15,18 @@ private const val MISSING_MOTION_CLEAR_SECONDS = 15.0
 private const val TRACKING_GAP_WARNING_SECONDS = 120.0
 private const val UPLOAD_STALL_WARNING_SECONDS = 120.0
 private const val MAX_TRACK_SPEED_MPS = 220.0 / 3.6
+private const val MOUNT_YAW_AGREEMENT_RADIANS = 0.5
+private const val COAST_JOURNAL_LIMIT = 180
+
+private data class CoastMark(
+    val time: Double,
+    val intervalSeconds: Double,
+    val speedMps: Double,
+    val courseRadians: Double,
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Double,
+)
 
 class TrackerBloc(
     scope: CoroutineScope,
@@ -97,6 +109,27 @@ class TrackerBloc(
     private var quietSamples = 0
     private var wakeSamples = 0
     private var gyroBias = 0.0
+    /** Phone-to-vehicle yaw once a GNSS segment agrees with the raw yaw integral. */
+    private var trustedCourse = false
+    private var mountYawOffset = 0.0
+    private var coastYawIntegral = 0.0
+    private var segmentFix: LocationFix? = null
+    private var segmentYaw = 0.0
+    private var segmentYawSamples = 0
+    private var yawMarkTime: Double? = null
+    private var yawMarkRate: Double? = null
+    private var heldPreciseSpeed: Double? = null
+    private var heldLatitude = Double.NaN
+    private var heldLongitude = Double.NaN
+    private var coastLat = Double.NaN
+    private var coastLon = Double.NaN
+    private var coastCursor = Double.NaN
+    private var coastStarted = false
+    private var coastFrozen = false
+    private var coastFrozenRadius = 100.0
+    private var coastAccuracy = 100.0
+    private var lastJournalTime = Double.NaN
+    private val coastJournal = mutableListOf<CoastMark>()
     private var pressureRate = 0.0
     private var previousPressure: Pair<Double, Double>? = null
     private var movingSince: Double? = null
@@ -576,6 +609,7 @@ class TrackerBloc(
             quietSamples = 0
             wakeSamples = 0
             gyroBias = 0.0
+            clearCoast()
             previousPressure = null
             pressureRate = 0.0
             movingSince = null
@@ -687,6 +721,7 @@ class TrackerBloc(
         if (state.value.activity == Activity.WALKING && fix.speedMps > 0.7 && fix.bearingDegrees >= 0) {
             freshCompass(now)?.let { compassOffset = wrapRadians((fix.bearingDegrees - it) * RADIANS) / RADIANS }
         }
+        val anchorAtFix = stop.active
         val departure = stop.confirmDeparture(fix)
         if (departure != null) {
             stop = StopAnchor(config.maxGnssAccuracyMeters)
@@ -768,12 +803,12 @@ class TrackerBloc(
             stop.add(estimate, now)
             recordHold(now, fix)
         } else {
-            record(
-                pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate,
-                fix,
-                if (pinned != null) setOf("motionUnconfirmed") else emptySet(),
-            )
+            val published = pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate
+            if (!closeCoast(fix, published, now)) {
+                record(published, fix, if (pinned != null) setOf("motionUnconfirmed") else emptySet())
+            }
         }
+        noteSegment(fix, estimate, anchorAtFix, now)
         if (pendingStill && !movementConfirmed) {
             pendingStill = false
             activity(Activity.STILL)
@@ -911,9 +946,17 @@ class TrackerBloc(
         val estimate = filter.predict(now, acceleration, yawRate - gyroBias,
             state.value.activity == Activity.IN_VEHICLE)
         if (estimate == null) {
+            if (trustedCourse && coastStarted && !coastFrozen) {
+                coastFrozen = true
+                coastFrozenRadius = coastAccuracy
+            }
             val cooperative = freshCooperative(now)
             mutableState.value = state.value.copy(estimate = cooperative, autonomousEstimate = null,
                 rejection = if (cooperative == null) "Prediction exceeds time or uncertainty limit" else null)
+        } else if (trustedCourse) {
+            val shown = estimate.copy(bearingDegrees = bearingDegrees(coastCourseRadians()))
+            extendCoast(now, sample, shown)
+            mutableState.value = state.value.copy(estimate = shown, autonomousEstimate = shown, rejection = null)
         } else {
             record(estimate, null)
         }
@@ -971,6 +1014,7 @@ class TrackerBloc(
             wakeSamples = 0
             movingSince = null
         }
+        noteYaw(sample)
         if (state.value.activity == Activity.STILL && wakeSamples >= 3) {
             stationaryConfirmed = false
             sensors.setStationary(false)
@@ -1098,6 +1142,7 @@ class TrackerBloc(
         extraFlags: Set<String> = emptySet(),
         force: Boolean = false,
         publish: Boolean = true,
+        stepMeters: Double? = null,
     ) {
         val active = session ?: return
         val now = clock.monotonicSeconds()
@@ -1150,12 +1195,13 @@ class TrackerBloc(
             distanceMeters(it.smoothedLatitude, it.smoothedLongitude, matched.latitude, matched.longitude)
         }
         // Accuracy and a long gap do not drop a chord the vehicle could actually have driven.
-        val tooFast = anchor != null && chord != null && chord > 0.0 &&
+        val tooFast = stepMeters == null && anchor != null && chord != null && chord > 0.0 &&
             (elapsed == null || elapsed <= 0.0 || chord / elapsed > MAX_TRACK_SPEED_MPS)
-        val routeBreak = anchor != null && (!confirmed || tooFast)
+        val routeBreak = stepMeters == null && anchor != null && (!confirmed || tooFast)
         if (routeBreak) pointFlags += "routeBreak"
         val distance = when {
             routeBreak -> null
+            stepMeters != null -> stepMeters
             anchor == null -> 0.0
             else -> chord
         }
@@ -1288,6 +1334,188 @@ class TrackerBloc(
             setOf("positionUnconfirmed"),
             publish = false,
         )
+    }
+
+    /** Raw phone yaw, without the learned [gyroBias]. The mount offset is applied only after agreement. */
+    private fun noteYaw(sample: MotionSample) {
+        val rate = sample.yawRateRadians?.takeIf { it.isFinite() }
+        val markTime = yawMarkTime
+        val markRate = yawMarkRate
+        if (markTime != null && markRate != null && sample.monotonicSeconds > markTime) {
+            val turn = markRate * (sample.monotonicSeconds - markTime)
+            val start = segmentFix?.monotonicSeconds
+            if (start != null && markTime >= start && sample.monotonicSeconds > start) {
+                segmentYaw += turn
+                segmentYawSamples++
+            }
+            if (trustedCourse) coastYawIntegral = wrapRadians(coastYawIntegral + turn)
+        }
+        yawMarkTime = sample.monotonicSeconds
+        yawMarkRate = rate
+    }
+
+    private fun noteSegment(fix: LocationFix, estimate: TrackEstimate, anchorAtFix: Boolean, now: Double) {
+        if (!fix.isPreciseFix() || fix.isMock ||
+            (fix.source != LocationSource.gps && fix.source != LocationSource.fused)
+        ) return
+        fix.speedMps.takeIf { it.isFinite() && it in 0.0..MAX_TRACK_SPEED_MPS }?.let { heldPreciseSpeed = it }
+        heldLatitude = estimate.latitude
+        heldLongitude = estimate.longitude
+        val start = segmentFix
+        if (start != null) considerTrust(start, fix, anchorAtFix, now)
+        segmentFix = fix
+        segmentYaw = 0.0
+        segmentYawSamples = 0
+        yawMarkTime = fix.monotonicSeconds
+        yawMarkRate = null
+        coastStarted = false
+    }
+
+    private fun considerTrust(start: LocationFix, later: LocationFix, anchorAtFix: Boolean, now: Double) {
+        if (anchorAtFix || interferenceFlags(now, later.source)) return
+        if (start.source != LocationSource.gps && start.source != LocationSource.fused) return
+        if (!start.isPreciseFix() || !later.isPreciseFix() || start.isMock || later.isMock) return
+        if (later.speedMps <= 0.3) return
+        if (start.bearingDegrees < 0.0 || later.bearingDegrees < 0.0) return
+        if (!start.bearingDegrees.isFinite() || !later.bearingDegrees.isFinite()) return
+        if (segmentYawSamples < 1) return
+        if (distanceMeters(start.latitude, start.longitude, later.latitude, later.longitude) < 8.0) return
+        val gnssDelta = wrapRadians((later.bearingDegrees - start.bearingDegrees) * RADIANS)
+        if (abs(wrapRadians(gnssDelta - segmentYaw)) <= MOUNT_YAW_AGREEMENT_RADIANS) {
+            trustedCourse = true
+            mountYawOffset = wrapRadians(later.bearingDegrees * RADIANS - segmentYaw)
+            coastYawIntegral = segmentYaw
+        } else {
+            trustedCourse = false
+            mountYawOffset = 0.0
+            coastYawIntegral = 0.0
+            discardCoastJournal()
+        }
+    }
+
+    private fun coastCourseRadians() = wrapRadians(mountYawOffset + coastYawIntegral)
+
+    private fun coastSpeed(sample: MotionSample): Double? {
+        val host = sample.alongTrackSpeedMps
+        if (host != null && host.isFinite() && host >= 0.0 && host <= MAX_TRACK_SPEED_MPS) return host
+        return heldPreciseSpeed
+    }
+
+    private fun extendCoast(now: Double, sample: MotionSample, estimate: TrackEstimate) {
+        val speed = coastSpeed(sample) ?: return
+        if (!heldLatitude.isFinite() || !heldLongitude.isFinite()) return
+        if (!coastStarted) {
+            val origin = segmentFix?.monotonicSeconds ?: return
+            coastLat = heldLatitude
+            coastLon = heldLongitude
+            coastCursor = origin
+            coastStarted = true
+        }
+        if (!coastCursor.isFinite() || now <= coastCursor) return
+        val course = coastCourseRadians()
+        val dt = now - coastCursor
+        val moved = moveBy(coastLat, coastLon, course, speed * dt)
+        coastLat = moved.first
+        coastLon = moved.second
+        coastCursor = now
+        coastAccuracy = estimate.accuracyMeters
+        if (coastFrozen) return
+        val sinceFix = segmentFix?.let { now - it.monotonicSeconds } ?: return
+        if (sinceFix > config.predictionHorizonSeconds || estimate.accuracyMeters > config.maxEstimateAccuracyMeters ||
+            coastJournal.size >= COAST_JOURNAL_LIMIT
+        ) {
+            coastFrozen = true
+            coastFrozenRadius = estimate.accuracyMeters
+            return
+        }
+        if (lastJournalTime.isFinite() && now - lastJournalTime < 1.0) return
+        coastJournal.add(CoastMark(now, dt, speed, course, coastLat, coastLon, estimate.accuracyMeters))
+        lastJournalTime = now
+    }
+
+    private fun moveBy(lat: Double, lon: Double, courseRadians: Double, meters: Double): Pair<Double, Double> {
+        val north = meters * cos(courseRadians)
+        val east = meters * sin(courseRadians)
+        val nextLat = lat + north / EARTH_RADIUS_METERS / RADIANS
+        val nextLon = lon + east /
+            (EARTH_RADIUS_METERS * cos(lat * RADIANS).coerceAtLeast(1e-8)) / RADIANS
+        return nextLat to nextLon
+    }
+
+    private suspend fun closeCoast(fix: LocationFix, estimate: TrackEstimate, now: Double): Boolean {
+        if (coastJournal.isEmpty()) return false
+        val closing = fix.isPreciseFix() && !fix.isMock &&
+            (fix.source == LocationSource.gps || fix.source == LocationSource.fused)
+        if (!closing || !trustedCourse || interferenceFlags(now, fix.source)) {
+            if (closing) discardCoastJournal()
+            return false
+        }
+        val end = coastJournal.last()
+        val radius = if (coastFrozen) coastFrozenRadius else min(coastAccuracy, config.maxEstimateAccuracyMeters)
+        val miss = distanceMeters(end.latitude, end.longitude, fix.latitude, fix.longitude)
+        val anchor = lastConfirmedPoint
+        val elapsed = lastConfirmedTime?.let { now - it }
+        val chord = anchor?.let {
+            distanceMeters(it.smoothedLatitude, it.smoothedLongitude, fix.latitude, fix.longitude)
+        }
+        val tooFast = anchor != null && chord != null && chord > 0.0 &&
+            (elapsed == null || elapsed <= 0.0 || chord / elapsed > MAX_TRACK_SPEED_MPS)
+        if (miss > radius || tooFast) {
+            discardCoastJournal()
+            return false
+        }
+        val marks = coastJournal.toList()
+        discardCoastJournal()
+        for (mark in marks) {
+            record(
+                TrackEstimate(
+                    latitude = mark.latitude,
+                    longitude = mark.longitude,
+                    accuracyMeters = mark.accuracyMeters.coerceAtLeast(3.0),
+                    speedMps = mark.speedMps,
+                    bearingDegrees = bearingDegrees(mark.courseRadians),
+                    monotonicSeconds = mark.time,
+                    source = LocationSource.deadReckoning,
+                ),
+                null,
+                force = true,
+                stepMeters = mark.speedMps * mark.intervalSeconds,
+            )
+        }
+        val tail = marks.last()
+        val remainder = distanceMeters(tail.latitude, tail.longitude, fix.latitude, fix.longitude)
+        record(estimate, fix, stepMeters = remainder)
+        return true
+    }
+
+    private fun interferenceFlags(now: Double, source: LocationSource): Boolean {
+        val active = flags(now, source)
+        return "suspectedInterference" in active || "suspectedSpoofing" in active
+    }
+
+    private fun discardCoastJournal() {
+        coastJournal.clear()
+        coastStarted = false
+        coastFrozen = false
+        coastFrozenRadius = config.maxEstimateAccuracyMeters
+        coastAccuracy = config.maxEstimateAccuracyMeters
+        coastCursor = Double.NaN
+        lastJournalTime = Double.NaN
+    }
+
+    private fun clearCoast() {
+        trustedCourse = false
+        mountYawOffset = 0.0
+        coastYawIntegral = 0.0
+        segmentFix = null
+        segmentYaw = 0.0
+        segmentYawSamples = 0
+        yawMarkTime = null
+        yawMarkRate = null
+        heldPreciseSpeed = null
+        heldLatitude = Double.NaN
+        heldLongitude = Double.NaN
+        discardCoastJournal()
     }
 
     private fun reject(reason: String) {

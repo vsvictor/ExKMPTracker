@@ -66,6 +66,20 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
   flag**, not invented acceleration.
   Quiet-motion magnitude remains usable without course calibration; unavailable
   navigation control components are null, not fabricated zero measurements.
+  A GNSS gap coasts on `alongTrackSpeedMps` when that along-body speed is finite
+  and inside 0..220 km/h. Otherwise, and when the field is null, negative, or
+  above the ceiling, the coast keeps the last accepted precise gps or fused
+  speed inside the same bounds. Phone longitudinal acceleration is not
+  integrated into that mileage. Course after GNSS loss is trusted on two
+  consecutive precise gps or fused fixes when the later speed is above 0.3 m/s,
+  the path is at least 8 m, both courses are finite, yaw-rate samples lie
+  between the fixes, the stop anchor is inactive, and interference flags are
+  absent. Agreement is within 0.5 rad between the GNSS course change and the
+  yaw-rate integral without `gyroBias`. The offset is the GNSS course minus
+  that integral. A larger difference clears trust: the coast holds the last
+  GNSS course and does not integrate yaw rate. The gap journal does not enter
+  the queue until a trusted precise fix closes the gap. The journal path and
+  the full chord of the same gap are not counted together.
 - Walking advances 0.75 m per step, 1–10 steps per event, with a GNSS-calibrated
   compass offset and the same prediction limits. It bridges gaps > 2 seconds,
   rather than double-counting fresh GNSS displacement. Step events need a
