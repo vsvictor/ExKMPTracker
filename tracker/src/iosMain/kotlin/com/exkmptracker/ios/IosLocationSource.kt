@@ -27,6 +27,7 @@ import platform.CoreLocation.kCLLocationAccuracyBestForNavigation
 import platform.Foundation.NSError
 import platform.Foundation.NSBundle
 import platform.Foundation.NSProcessInfo
+import platform.Foundation.NSTimer
 import platform.darwin.NSObject
 
 private fun iosMajorVersion(): Int =
@@ -52,6 +53,9 @@ internal class IosLocationSource(
     /** Latest valid true-north compass heading with its observation time in the tracker clock. */
     var latestHeading: IosHeadingObservation? = null
         private set
+    private var updatesStarted = false
+    private var silenceReported = false
+    private var silenceTimer: NSTimer? = null
 
     init {
         manager.delegate = delegate
@@ -91,6 +95,8 @@ internal class IosLocationSource(
             reportError("Background location needs UIBackgroundModes=location, an Always-location usage description, and Always authorization; continuing foreground-only")
         }
         manager.startUpdatingLocation()
+        updatesStarted = true
+        armSilenceWatch()
         if (CLLocationManager.headingAvailable()) {
             manager.headingFilter = kCLHeadingFilterNone
             manager.startUpdatingHeading()
@@ -102,9 +108,24 @@ internal class IosLocationSource(
 
     fun stop() {
         latestHeading = null
+        updatesStarted = false
+        silenceTimer?.invalidate()
+        silenceTimer = null
         manager.stopUpdatingLocation()
         manager.stopUpdatingHeading()
         manager.allowsBackgroundLocationUpdates = false
+    }
+
+    private fun armSilenceWatch() {
+        silenceTimer?.invalidate()
+        silenceTimer = NSTimer.scheduledTimerWithTimeInterval(60.0, true) {
+            if (!updatesStarted) return@scheduledTimerWithTimeInterval
+            if (!silenceReported) {
+                silenceReported = true
+                reportError("Precise location stream is silent; the request is refreshed")
+            }
+            manager.startUpdatingLocation()
+        }
     }
 
     private fun onLocations(locations: List<*>) {
@@ -155,6 +176,8 @@ internal class IosLocationSource(
                 ),
             ),
         )
+        silenceReported = false
+        if (updatesStarted) armSilenceWatch()
     }
 
     private fun isSimulatedLocation(location: CLLocation): Boolean {

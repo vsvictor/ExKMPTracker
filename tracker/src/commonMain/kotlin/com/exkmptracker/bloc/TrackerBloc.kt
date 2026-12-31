@@ -14,6 +14,7 @@ private const val RAW_OBSERVATION_TIME_SKEW_MS = 30_000.0
 private const val MISSING_MOTION_CLEAR_SECONDS = 15.0
 private const val TRACKING_GAP_WARNING_SECONDS = 120.0
 private const val UPLOAD_STALL_WARNING_SECONDS = 120.0
+private const val MAX_TRACK_SPEED_MPS = 220.0 / 3.6
 
 class TrackerBloc(
     scope: CoroutineScope,
@@ -75,9 +76,14 @@ class TrackerBloc(
     private var movementConfirmed = false
     private var confirmedMovementSpeedMps: Double? = null
     private var lastRaw: LocationFix? = null
+    private var lastDelivered: LocationFix? = null
+    private var loggedRejection: String? = null
     private var lastRecorded: TrackEstimate? = null
     private var lastStatisticsPoint: TrackPoint? = null
     private var lastStatisticsTime: Double? = null
+    /** Mileage anchor. An unconfirmed breadcrumb must not eat the next legal chord. */
+    private var lastConfirmedPoint: TrackPoint? = null
+    private var lastConfirmedTime: Double? = null
     private var pendingRouteBreak = false
     private var stopReacquisition: StopReacquisition? = null
     private val stationaryStatisticsOrigins = mutableMapOf<LocationSource, LocationFix>()
@@ -554,9 +560,13 @@ class TrackerBloc(
             clearPark()
             clearMotionClassification()
             lastRaw = null
+            lastDelivered = null
+            loggedRejection = null
             lastRecorded = null
             lastStatisticsPoint = null
             lastStatisticsTime = null
+            lastConfirmedPoint = null
+            lastConfirmedTime = null
             pendingRouteBreak = false
             stopReacquisition = null
             stationaryStatisticsOrigins.clear()
@@ -601,6 +611,10 @@ class TrackerBloc(
         if (!age.isFinite() || age <= -2.0 || age > MAX_POSITION_FIX_AGE_SECONDS) {
             return reject("Fix outside -2..10 second age window")
         }
+        if (fix.latitude.isFinite() && fix.longitude.isFinite() &&
+            fix.accuracyMeters.isFinite() && fix.accuracyMeters > 0.0) {
+            lastDelivered = fix
+        }
         if (!state.value.sections.stage1) {
             require(listOf(fix.latitude, fix.longitude, fix.accuracyMeters, fix.speedMps, fix.bearingDegrees).all { it.isFinite() } &&
                 abs(fix.latitude) <= 90 && abs(fix.longitude) <= 180 && fix.accuracyMeters > 0) { "Invalid raw position" }
@@ -619,21 +633,21 @@ class TrackerBloc(
             return reject(if (fix.source == LocationSource.network) "Network fix superseded by recent GNSS"
                 else "Coarse fix superseded by recent precise fix")
         }
-        if (fix.source != LocationSource.network && guard.suspect(now)) return reject("GNSS time disagrees with server")
-        if (lastRaw?.let { now - it.monotonicSeconds >= TRACKING_GAP_WARNING_SECONDS } == true) {
+        val rawGap = lastRaw?.let { now - it.monotonicSeconds }
+        if (rawGap != null && rawGap >= TRACKING_GAP_WARNING_SECONDS &&
+            stop.active && stopReacquisition == null) {
+            stopReacquisition = StopReacquisition()
+            stationaryConfirmed = false
+            movementConfirmed = false
+            confirmedMovementSpeedMps = null
             pendingRouteBreak = true
-            if (stop.active && stopReacquisition == null) {
-                stopReacquisition = StopReacquisition()
-                stationaryConfirmed = false
-                movementConfirmed = false
-                confirmedMovementSpeedMps = null
-            }
         }
+        if (rawGap != null && rawGap >= config.predictionHorizonSeconds) pendingRouteBreak = true
         val previousPrediction = state.value.autonomousEstimate?.takeIf { it.source == LocationSource.deadReckoning }
         val controls = controls(now)
         val estimate = filter.fix(fix, controls.first, controls.second, state.value.activity == Activity.IN_VEHICLE,
             guard.strongCn0(fix.monotonicSeconds))
-            ?: return reject(filter.rejection ?: "Rejected fix")
+            ?: return reject(filter.rejection ?: "Rejected fix", fix)
         lastRaw = fix
         if (previousPrediction != null && fix.source in setOf(LocationSource.gps, LocationSource.fused)) {
             val stats = state.value.statistics
@@ -752,7 +766,7 @@ class TrackerBloc(
                     stationaryDriftMaxMeters = max(old.stationaryDriftMaxMeters, drift))
             }
             stop.add(estimate, now)
-            record(heldEstimate(now) ?: estimate, fix)
+            recordHold(now, fix)
         } else {
             record(
                 pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate,
@@ -782,7 +796,7 @@ class TrackerBloc(
         if (stopReacquisition != null) {
             mutableState.value = state.value.copy(estimate = null, autonomousEstimate = null)
         } else if (stop.active) {
-            heldEstimate(now)?.let { record(it, raw) }
+            recordHold(now, raw)
         } else if (raw != null && now - raw.monotonicSeconds > 2.0 &&
             state.value.activity != Activity.WALKING && state.value.activity != Activity.STILL) {
             // Quiet IMU alone cannot distinguish a parked car from constant-speed driving.
@@ -813,6 +827,7 @@ class TrackerBloc(
             mutableState.value = state.value.copy(estimate = cooperative, autonomousEstimate = null,
                 rejection = if (cooperative == null) "No reliable position: prediction horizon exceeded" else null)
         }
+        recordDeliveryMark(now)
         val speed = state.value.estimate?.speedMps ?: 0.0
         if (now - lastFlush >= throttle.flushIntervalSeconds(speed, stop.active) && flushJob == null) scheduleFlush(now)
         val source = state.value.estimate?.source
@@ -837,6 +852,57 @@ class TrackerBloc(
 
     private fun heldEstimate(now: Double) =
         stop.estimate(now, lastPreciseTime.takeIf { it.isFinite() && it > 0.0 })
+
+    /**
+     * A crawl that is still farther from the raw fix than the estimate cap is not a position.
+     * One point is stored on the raw fix, and the anchor restarts there.
+     * A speed-legal chord from the last confirmed point is kept; `routeBreak` is not forced.
+     */
+    private suspend fun recordHold(now: Double, raw: LocationFix?) {
+        val held = heldEstimate(now) ?: return
+        val fresh = raw?.takeIf {
+            val age = now - it.monotonicSeconds
+            age.isFinite() && age > -2.0 && age <= MAX_POSITION_FIX_AGE_SECONDS && it.isPreciseFix()
+        }
+        if (fresh != null &&
+            distanceMeters(held.latitude, held.longitude, fresh.latitude, fresh.longitude) >
+            config.maxEstimateAccuracyMeters
+        ) {
+            val snapped = held.copy(
+                latitude = fresh.latitude,
+                longitude = fresh.longitude,
+                accuracyMeters = fresh.accuracyMeters,
+                speedMps = 0.0,
+                monotonicSeconds = now,
+                source = LocationSource.stationary,
+            )
+            stop = StopAnchor(config.maxGnssAccuracyMeters)
+            stop.begin(snapped)
+            pendingRouteBreak = true
+            record(heldEstimate(now) ?: snapped, fresh, force = true)
+            return
+        }
+        record(held, raw)
+    }
+
+    private suspend fun recordDeliveryMark(now: Double) {
+        val delivered = lastDelivered ?: return
+        val age = now - delivered.monotonicSeconds
+        val recordedAt = lastStatisticsTime ?: sessionStartedAt
+        if (!delivered.isPreciseFix() || age !in -2.0..MAX_POSITION_FIX_AGE_SECONDS ||
+            now - recordedAt < config.predictionHorizonSeconds) return
+        val mark = TrackEstimate(
+            latitude = delivered.latitude,
+            longitude = delivered.longitude,
+            accuracyMeters = delivered.accuracyMeters,
+            speedMps = 0.0,
+            bearingDegrees = delivered.bearingDegrees.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            monotonicSeconds = now,
+            source = delivered.source,
+        )
+        pendingRouteBreak = true
+        record(mark, delivered, setOf("positionUnconfirmed", "routeBreak"), force = true)
+    }
 
     private suspend fun predict(now: Double) {
         val sample = motion?.takeIf { now - it.monotonicSeconds in 0.0..1.0 } ?: return
@@ -1009,6 +1075,8 @@ class TrackerBloc(
 
     private fun flags(now: Double, source: LocationSource?): Set<String> = buildSet {
         addAll(guard.flags(now, clock.wallTimeMs(), source != LocationSource.network))
+        // A GNSS clock that disagrees with the server is evidence, not a dropped fix.
+        if (source != LocationSource.network && guard.suspect(now)) add("gnssTimeUnverified")
         if (source == LocationSource.network || lastRaw?.source == LocationSource.network) add("networkFallback")
         if (!stop.active && lastRaw?.let {
                 now - it.monotonicSeconds > config.predictionHorizonSeconds ||
@@ -1029,6 +1097,7 @@ class TrackerBloc(
         raw: LocationFix?,
         extraFlags: Set<String> = emptySet(),
         force: Boolean = false,
+        publish: Boolean = true,
     ) {
         val active = session ?: return
         val now = clock.monotonicSeconds()
@@ -1042,15 +1111,20 @@ class TrackerBloc(
         }
         val recordSpeed = when {
             stationaryConfirmed -> 0.0
-            movingSpeed != null -> movingSpeed
-            else -> estimate.speedMps.takeIf { it > 0.0 }
+            movingSpeed != null -> movingSpeed.coerceIn(0.0, MAX_TRACK_SPEED_MPS)
+            else -> estimate.speedMps.takeIf { it.isFinite() && it > 0.0 }?.coerceAtMost(MAX_TRACK_SPEED_MPS)
         }
         val estimateForRecord = recordSpeed?.let { estimate.copy(speedMps = it) } ?: estimate
         val activeFlags = flags(now, estimate.source)
-        mutableState.value = state.value.copy(estimate = estimateForRecord, flags = activeFlags + extraFlags,
-            autonomousEstimate = if (estimate.source == LocationSource.cooperative)
-                state.value.autonomousEstimate else estimateForRecord)
-        if (!force && !pendingRouteBreak && !throttle.shouldRecord(estimateForRecord, stationary = stationaryConfirmed)) return
+        val due = force ||
+            (pendingRouteBreak && "positionUnconfirmed" !in extraFlags) ||
+            throttle.shouldRecord(estimateForRecord, stationary = stationaryConfirmed)
+        if (publish) {
+            mutableState.value = state.value.copy(estimate = estimateForRecord, flags = activeFlags + extraFlags,
+                autonomousEstimate = if (estimate.source == LocationSource.cooperative)
+                    state.value.autonomousEstimate else estimateForRecord)
+        }
+        if (!due) return
         val pointFlags = activeFlags.toMutableSet()
         pointFlags.addAll(extraFlags)
         if (raw != null && currentRaw == null) pointFlags += "rawFixStale"
@@ -1069,18 +1143,23 @@ class TrackerBloc(
         require(listOf(matched.latitude, matched.longitude, matched.accuracyMeters, matched.speedMps,
             matched.bearingDegrees).all { it.isFinite() } && abs(matched.latitude) <= 90 &&
             abs(matched.longitude) <= 180 && matched.accuracyMeters > 0) { "Invalid map matching result" }
-        val previous = lastStatisticsPoint
-        val routeBreak = previous != null && (
-            pendingRouteBreak || lastStatisticsTime?.let { now - it >= TRACKING_GAP_WARNING_SECONDS } == true ||
-                matched.accuracyMeters > config.maxEstimateAccuracyMeters ||
-                previous.smoothedAccuracyMeters > config.maxEstimateAccuracyMeters ||
-                "positionUnconfirmed" in pointFlags || "positionUnconfirmed" in previous.flags
-            )
-        if (routeBreak) pointFlags += "routeBreak"
-        val distance = previous?.takeUnless { routeBreak }?.let {
+        val confirmed = "positionUnconfirmed" !in pointFlags
+        val anchor = lastConfirmedPoint
+        val elapsed = lastConfirmedTime?.let { now - it }
+        val chord = anchor?.let {
             distanceMeters(it.smoothedLatitude, it.smoothedLongitude, matched.latitude, matched.longitude)
-        } ?: if (routeBreak) null else 0.0
-        val phantomDistance = if (routeBreak) null else if (previous?.source == LocationSource.stationary &&
+        }
+        // Accuracy and a long gap do not drop a chord the vehicle could actually have driven.
+        val tooFast = anchor != null && chord != null && chord > 0.0 &&
+            (elapsed == null || elapsed <= 0.0 || chord / elapsed > MAX_TRACK_SPEED_MPS)
+        val routeBreak = anchor != null && (!confirmed || tooFast)
+        if (routeBreak) pointFlags += "routeBreak"
+        val distance = when {
+            routeBreak -> null
+            anchor == null -> 0.0
+            else -> chord
+        }
+        val phantomDistance = if (routeBreak) null else if (anchor?.source == LocationSource.stationary &&
             matched.source == LocationSource.stationary
         ) distance else 0.0
         val point = TrackPoint(
@@ -1091,9 +1170,11 @@ class TrackerBloc(
             smoothedAccuracyMeters = matched.accuracyMeters,
             speedMps = when {
                 stationaryConfirmed -> 0.0
-                movingSpeed != null -> movingSpeed
+                movingSpeed != null -> movingSpeed.coerceIn(0.0, MAX_TRACK_SPEED_MPS)
                 matched.source == LocationSource.network -> null
-                matched.speedMps > 0.0 -> matched.speedMps
+                matched.speedMps.isFinite() && matched.speedMps > 0.0 ->
+                    matched.speedMps.coerceAtMost(MAX_TRACK_SPEED_MPS)
+                "positionUnconfirmed" in pointFlags -> 0.0
                 else -> null
             },
             bearingDegrees = matched.bearingDegrees.takeUnless { matched.source == LocationSource.network },
@@ -1115,6 +1196,10 @@ class TrackerBloc(
         ))
         lastStatisticsPoint = point
         lastStatisticsTime = now
+        if ("positionUnconfirmed" !in point.flags) {
+            lastConfirmedPoint = point
+            lastConfirmedTime = now
+        }
         pendingRouteBreak = false
         throttle.recorded(matched)
         lastRecorded = matched
@@ -1182,10 +1267,50 @@ class TrackerBloc(
         )
     }
 
+    /**
+     * A rejected precise fix still marks where the receiver was. The throttle keeps the cadence,
+     * the speed stays inside the server range, and the point does not move the mileage anchor.
+     */
+    private suspend fun recordRejected(fix: LocationFix) {
+        val legalSpeed = fix.speedMps.takeIf { it.isFinite() && it in 0.0..MAX_TRACK_SPEED_MPS } ?: 0.0
+        val stationary = legalSpeed < 0.5
+        record(
+            TrackEstimate(
+                latitude = fix.latitude,
+                longitude = fix.longitude,
+                accuracyMeters = fix.accuracyMeters,
+                speedMps = if (stationary) 0.0 else legalSpeed,
+                bearingDegrees = fix.bearingDegrees.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                monotonicSeconds = fix.monotonicSeconds,
+                source = if (stationary) LocationSource.stationary else fix.source,
+            ),
+            fix,
+            setOf("positionUnconfirmed"),
+            publish = false,
+        )
+    }
+
     private fun reject(reason: String) {
         val stats = state.value.statistics
         mutableState.value = state.value.copy(rejection = reason, rejectedFixes = state.value.rejectedFixes + 1,
             statistics = stats.copy(rejections = stats.rejections + (reason to ((stats.rejections[reason] ?: 0L) + 1))))
+        if (loggedRejection != reason) {
+            loggedRejection = reason
+            logger.error("Rejected fix: $reason", null)
+        }
+    }
+
+    private suspend fun reject(reason: String, fix: LocationFix) {
+        reject(reason)
+        val candidate = fix.takeIf {
+            it.isPreciseFix() && !it.isMock &&
+                it.latitude.isFinite() && it.longitude.isFinite() &&
+                it.accuracyMeters.isFinite() && it.accuracyMeters > 0.0 &&
+                it.monotonicSeconds.isFinite()
+        } ?: return
+        val age = clock.monotonicSeconds() - candidate.monotonicSeconds
+        if (!age.isFinite() || age <= -2.0 || age > MAX_POSITION_FIX_AGE_SECONDS) return
+        recordRejected(candidate)
     }
 
     private fun fail(message: String, cause: Throwable?) {

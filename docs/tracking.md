@@ -340,7 +340,7 @@ plus one disabled hook, bound that drift:
   `suspectedInterference` / `suspectedSpoofing`. The `SUSPECTED_*` aliases are also set.
   These are heuristics, not proof.
 - **GNSS time check** — section 7. A fix whose satellite time disagrees with the server
-  clock is rejected immediately.
+  clock stays in the track with `gnssTimeUnverified`.
 - Active flags are stored on each queued point (`flags`), so the backend sees the device
   trust assessment next to each coordinate. iOS does not expose raw GNSS AGC or receiver
   clock measurements, and the runtime does not invent them.
@@ -356,9 +356,10 @@ Two clocks are compared with the device:
    `deviceTimeMismatch` is set. Points are still recorded: the server can correct the stamps.
 2. **GNSS clock.** The native layer reports satellite `utcTimeMs` and its bias uncertainty.
    If a fresh GNSS time (≤ 5 s old) disagrees with the extrapolated server reference by more
-   than `2000 ms + network uncertainty + GNSS uncertainty`, `TimeGuard` rejects the fix.
-   Without a fresh GNSS time, `gnssTimeUnverified` is set instead. Network-provider fixes
-   skip this check. iOS has no raw GNSS clock measurements, so that path stays unverified.
+   than `2000 ms + network uncertainty + GNSS uncertainty`, the point is marked
+   `gnssTimeUnverified` and still enters the filter. The same flag is set when no fresh
+   GNSS time is available. Network-provider fixes skip this check. iOS has no raw GNSS
+   clock measurements, so that path stays unverified.
 
 ## 8. Recording: throttle and point model
 
@@ -405,13 +406,22 @@ Queued point contents:
 | `phantomIncrementMeters` | `trackIncrementMeters` only when this and the preceding point are both stationary; otherwise zero, or omitted across an unknown segment |
 
 After 120 seconds without a position, an old stationary anchor is no longer
-published. The tracker records accepted fixes during reacquisition with
+published. A transition that is still farther from the raw precise fix than the
+estimate accuracy cap is not stored as a crawl: one point is stored on the raw
+fix. The tracker records accepted fixes during reacquisition with
 `positionUnconfirmed` and `routeBreak` until three distinct, plausible precise
 observations spanning at least two seconds confirm the new position. These
 observations are retained but are not connected or counted as distance. The
-tracker also marks `routeBreak` when recorded points are at least 120 seconds
-apart or either position exceeds the configured maximum estimate uncertainty.
-Unknown increments are omitted, not represented as a zero-distance journey.
+confirming point measures its chord from the last confirmed point, not from an
+intervening breadcrumb. `routeBreak` and a null increment remain only for an
+unconfirmed point and for a chord faster than 220 km/h. Accuracy above 100 m
+and a gap longer than 180 s do not by themselves drop the increment. A long gap
+can cut a corner; the speed cap is the bound. The chord can be wrong by about
+the raw fix radius. A rejected precise fix is written on the normal throttle
+with `positionUnconfirmed`: speed stays inside 0..220 km/h, mileage does not
+grow, and the reason is logged once per change without coordinates. If the
+throttle records nothing, one fallback mark remains after 180 s. Unknown
+increments are omitted, not represented as a zero-distance journey.
 The total distance covers only recorded segments and excludes unknown travel.
 The existing FIFO queue and location/upload health alerts continue to operate.
 

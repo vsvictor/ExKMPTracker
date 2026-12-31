@@ -46,7 +46,11 @@ class TrackerBlocTests {
         }
     }
 
-    private class Fixture(scope: CoroutineScope, config: TrackerConfig = TrackerConfig()) {
+    private class Fixture(
+        scope: CoroutineScope,
+        config: TrackerConfig = TrackerConfig(),
+        matcher: MapMatcher? = null,
+    ) {
         val clock = Clock()
         val queue = Queue()
         val transport = Transport()
@@ -56,7 +60,7 @@ class TrackerBlocTests {
             object : PointIdGenerator { override fun newId() = (++nextId).toString(16).padStart(32, '0') },
             object : TrackerLogger { override fun error(message: String, cause: Throwable?) { logged.add(message) } },
             object : SensorController { override fun setStationary(stationary: Boolean) {} },
-            config = config)
+            config = config, mapMatcher = matcher)
         fun fix(time: Double = clock.now, source: LocationSource = LocationSource.gps) {
             bloc.dispatch(TrackerEvent.Position(LocationFix(50.0, 30.0, 5.0,
                 (time * 1000).toLong(), time, source, 0.0, 0.0)))
@@ -432,16 +436,59 @@ class TrackerBlocTests {
         val points = f.transport.batches.flatten() + f.queue.peek(session.identity, 100)
         val recovered = points.takeLast(3)
         assertEquals(3, recovered.size)
-        assertTrue(recovered.take(2).all { "positionUnconfirmed" in it.flags && "routeBreak" in it.flags })
-        assertTrue(recovered.all { it.trackIncrementMeters == null && "routeBreak" in it.flags })
+        assertTrue(recovered.take(2).all {
+            it.trackIncrementMeters == null && "positionUnconfirmed" in it.flags && "routeBreak" in it.flags
+        })
         assertTrue(recovered.all { it.smoothedLatitude > 50.02 })
         assertFalse("positionUnconfirmed" in recovered.last().flags)
+        assertFalse("routeBreak" in recovered.last().flags)
+        val increment = assertNotNull(recovered.last().trackIncrementMeters)
+        assertTrue(increment > 2_000.0)
+        assertEquals(increment, f.bloc.state.value.statistics.trackMeters, 1.0)
         assertFalse(f.bloc.state.value.locationStale)
-        assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
     }
 
-    @Test fun twoMinuteGapStartsAnUnknownSegmentWithoutDiscardingTheFix() = runTest {
+    @Test fun throttleGapKeepsMileageWhenBothFixesArePrecise() = runTest {
         val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 121.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.002, 30.0, 5.0, 121_000L, 121.0, LocationSource.gps, 8.0, 0.0,
+        )))
+        runCurrent()
+        val points = f.queue.peek(session.identity, 100)
+        assertEquals(2, points.size)
+        assertFalse("routeBreak" in points.last().flags)
+        val increment = assertNotNull(points.last().trackIncrementMeters)
+        assertTrue(increment > 200.0)
+        assertEquals(increment, f.bloc.state.value.statistics.trackMeters, 1e-6)
+    }
+
+    @Test fun predictionHorizonKeepsALegalChord() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 182.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.002, 30.0, 5.0, 182_000L, 182.0, LocationSource.gps, 8.0, 0.0,
+        )))
+        runCurrent()
+        val points = f.queue.peek(session.identity, 100)
+        assertEquals(2, points.size)
+        assertFalse("routeBreak" in points.last().flags)
+        val increment = assertNotNull(points.last().trackIncrementMeters)
+        assertTrue(increment > 200.0)
+        assertEquals(increment, f.bloc.state.value.statistics.trackMeters, 1e-6)
+    }
+
+    @Test fun chordFasterThanTheVehicleOmitsMileage() = runTest {
+        val f = Fixture(backgroundScope, matcher = object : MapMatcher {
+            override suspend fun match(estimate: TrackEstimate) =
+                if (estimate.monotonicSeconds > 100.0) estimate.copy(latitude = 50.2) else estimate
+        })
         f.bloc.dispatch(TrackerEvent.Start(session))
         f.fix()
         runCurrent()
@@ -455,6 +502,121 @@ class TrackerBlocTests {
         assertContains(points.last().flags, "routeBreak")
         assertNull(points.last().trackIncrementMeters)
         assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
+    }
+
+    @Test fun longStopTransitionPublishesTheRawFix() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+        f.clock.now = 171.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.09, 30.0, 5.0, 171_000L, 171.0, LocationSource.gps, 0.0, 0.0,
+        )))
+        runCurrent()
+        val point = f.queue.peek(session.identity, 10).last()
+        assertEquals(50.09, assertNotNull(point.rawLatitude), 1e-9)
+        assertEquals(50.09, point.smoothedLatitude, 1e-4)
+        assertTrue(point.smoothedAccuracyMeters < 100.0)
+        assertContains(point.flags, "positionUnconfirmed")
+        assertContains(point.flags, "routeBreak")
+        assertNull(point.trackIncrementMeters)
+    }
+
+    @Test fun shortStopTransitionKeepsTheCrawl() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        f.bloc.dispatch(TrackerEvent.ActivityChanged(Activity.STILL))
+        runCurrent()
+        f.clock.now = 21.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.00027, 30.0, 5.0, 21_000L, 21.0, LocationSource.gps, 0.0, 0.0,
+        )))
+        runCurrent()
+        val point = f.queue.peek(session.identity, 10).last()
+        assertEquals(50.00027, assertNotNull(point.rawLatitude), 1e-9)
+        assertTrue(point.smoothedLatitude < 50.0001)
+        assertFalse("routeBreak" in point.flags)
+    }
+
+    @Test fun rejectedFixesLeaveOneMarkedPointAfterTheHorizon() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 182.0
+        val rejected = LocationFix(50.001, 30.0, 5.0, 182_000L, 182.0, LocationSource.gps, 80.0, 0.0)
+        f.bloc.dispatch(TrackerEvent.Position(rejected))
+        f.bloc.dispatch(TrackerEvent.Position(rejected))
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        val points = f.transport.batches.flatten() + f.queue.peek(session.identity, 10)
+        assertEquals(2, points.size)
+        assertContains(points.last().flags, "positionUnconfirmed")
+        assertContains(points.last().flags, "routeBreak")
+        assertNull(points.last().trackIncrementMeters)
+        assertEquals(50.001, assertNotNull(points.last().rawLatitude), 1e-9)
+        assertEquals(0.0, points.last().speedMps)
+        assertEquals(1, f.logged.count { it.startsWith("Rejected fix:") })
+    }
+
+    @Test fun rejectedFixesFollowTheThrottleInsteadOfTheHorizon() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        fun rejectAt(time: Double, latitude: Double) {
+            f.clock.now = time
+            f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+                latitude, 30.0, 5.0, (time * 1000).toLong(), time, LocationSource.gps, 80.0, 0.0,
+            )))
+            runCurrent()
+        }
+        rejectAt(31.0, 50.0001)
+        rejectAt(40.0, 50.0002)
+        rejectAt(62.0, 50.0003)
+        val marked = f.queue.peek(session.identity, 10).filter { "positionUnconfirmed" in it.flags }
+        assertEquals(2, marked.size)
+        assertTrue(marked.all { it.trackIncrementMeters == null && it.speedMps == 0.0 && "routeBreak" in it.flags })
+        assertEquals(0.0, f.bloc.state.value.statistics.trackMeters)
+    }
+
+    @Test fun gnssTimeDisagreeingWithTheServerStaysInTheTrack() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        f.bloc.dispatch(TrackerEvent.Gnss(GnssEvidence(
+            monotonicSeconds = f.clock.now,
+            utcTimeMs = 60_000.0,
+            uncertaintyMs = 0.0,
+        )))
+        f.fix()
+        runCurrent()
+        val point = f.queue.peek(session.identity, 10).single()
+        assertContains(point.flags, "gnssTimeUnverified")
+        assertEquals(1L, f.bloc.state.value.acceptedFixes)
+        assertFalse(f.logged.any { it.startsWith("Rejected fix:") })
+    }
+
+    @Test fun accuracyAboveTheCapKeepsALegalChord() = runTest {
+        val f = Fixture(backgroundScope, TrackerConfig(maxEstimateAccuracyMeters = 1.0))
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        f.fix()
+        runCurrent()
+        f.clock.now = 40.0
+        f.bloc.dispatch(TrackerEvent.Position(LocationFix(
+            50.002, 30.0, 5.0, 40_000L, 40.0, LocationSource.gps, 8.0, 0.0,
+        )))
+        runCurrent()
+        val point = f.queue.peek(session.identity, 10).last()
+        assertTrue(point.smoothedAccuracyMeters > 1.0)
+        val increment = assertNotNull(point.trackIncrementMeters)
+        assertTrue(increment > 200.0)
+        assertFalse("routeBreak" in point.flags)
+        assertEquals(increment, f.bloc.state.value.statistics.trackMeters, 1e-6)
     }
 
     @Test fun rawObservationTimestampIsRebasedWhenItDisagreesWithMonotonicTime() = runTest {

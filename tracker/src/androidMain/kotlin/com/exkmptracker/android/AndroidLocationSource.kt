@@ -38,6 +38,9 @@ internal const val CACHED_FIX_MAX_AGE_MS = 5_000L
 /** Network fixes are used only after this long without a GPS or fused fix. */
 internal const val NETWORK_STANDBY_MS = 10_000L
 
+/** Re-request the stream when the provider stops delivering. */
+internal const val LOCATION_SILENCE_MS = 60_000L
+
 internal fun androidLocationRequestSpec(stationary: Boolean) = AndroidLocationRequestSpec(
     intervalMs = if (stationary) 5_000L else 1_000L,
     maxUpdateAgeMs = CACHED_FIX_MAX_AGE_MS,
@@ -82,6 +85,18 @@ class AndroidLocationSource(
             requestPlatformProvider(LocationManager.NETWORK_PROVIDER, permitted, LocationSource.network, currentInterval())
         }
     }
+    private var silenceReported = false
+    private val silenceWatch = Runnable {
+        synchronized(this) {
+            if (closed.get()) return@synchronized
+            if (!silenceReported) {
+                silenceReported = true
+                report("Precise location stream is silent; the request is refreshed", null)
+            }
+            if (fusedRequested || platformListeners.isNotEmpty()) retarget() else startUpdates()
+            armSilenceWatchLocked()
+        }
+    }
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             result.locations.forEach { emit(it, LocationSource.fused) }
@@ -117,6 +132,12 @@ class AndroidLocationSource(
             report("No active precise location provider is available; network fixes are used as fallback", null)
             requestPlatformProvider(LocationManager.NETWORK_PROVIDER, fine || coarse, LocationSource.network, interval)
         }
+        armSilenceWatchLocked()
+    }
+
+    private fun armSilenceWatchLocked() {
+        handler.removeCallbacks(silenceWatch)
+        handler.postDelayed(silenceWatch, LOCATION_SILENCE_MS)
     }
 
     private fun armNetworkStandby() {
@@ -230,6 +251,7 @@ class AndroidLocationSource(
     private fun stopUpdates() {
         requestGeneration++
         handler.removeCallbacks(networkStandby)
+        handler.removeCallbacks(silenceWatch)
         if (fusedRequested) {
             fused.removeLocationUpdates(fusedCallback)
                 .addOnFailureListener { report("Unable to stop fused location updates", it) }
@@ -262,6 +284,15 @@ class AndroidLocationSource(
             isMock = location.isFromMockProvider,
         )
         dispatch(TrackerEvent.Position(fix))
+        if (source != LocationSource.network) {
+            handler.post {
+                synchronized(this) {
+                    if (closed.get()) return@synchronized
+                    silenceReported = false
+                    armSilenceWatchLocked()
+                }
+            }
+        }
     }
 
     private fun currentInterval() = androidLocationRequestSpec(stationary).intervalMs
