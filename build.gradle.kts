@@ -6,5 +6,5 @@ plugins {
 
 allprojects {
     group = "com.exkmptracker"
-    version = "1.1.26"
+    version = "1.1.27"
 }
