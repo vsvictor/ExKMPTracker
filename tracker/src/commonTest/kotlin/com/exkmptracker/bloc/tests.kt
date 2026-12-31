@@ -974,6 +974,44 @@ class TrackerBlocTests {
         assertNull(f.bloc.state.value.estimate)
     }
 
+    @Test fun imuHoleKeepsConstantSpeed() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        f.gps(1.0, 50.0, 30.0, 8.0, 0.0)
+        runCurrent()
+        f.bloc.dispatch(TrackerEvent.Motion(MotionSample(1.0, 0.0, 0.0, 0.3)))
+        runCurrent()
+        f.clock.now = 4.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        val coast = assertNotNull(f.bloc.state.value.estimate)
+        assertEquals(LocationSource.deadReckoning, coast.source)
+        assertContains(f.bloc.state.value.flags, "imuUnavailable")
+        assertEquals(24.0, com.exkmptracker.filter.distanceMeters(50.0, 30.0, coast.latitude, 30.0), 1.0)
+        assertEquals(30.0, coast.longitude, 1e-4)
+        assertEquals(8.0, coast.speedMps, 0.5)
+        f.clock.now = 182.0
+        f.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        assertNull(f.bloc.state.value.estimate)
+
+        val fresh = Fixture(backgroundScope)
+        fresh.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        fresh.gps(1.0, 50.0, 30.0, 8.0, 0.0)
+        runCurrent()
+        fresh.clock.now = 4.0
+        fresh.bloc.dispatch(TrackerEvent.Motion(MotionSample(4.0, null, null, 0.3)))
+        runCurrent()
+        fresh.bloc.dispatch(TrackerEvent.Tick)
+        runCurrent()
+        val held = assertNotNull(fresh.bloc.state.value.estimate)
+        assertEquals(LocationSource.deadReckoning, held.source)
+        assertContains(fresh.bloc.state.value.flags, "imuUnavailable")
+        assertEquals(24.0, com.exkmptracker.filter.distanceMeters(50.0, 30.0, held.latitude, 30.0), 1.0)
+    }
+
     @Test fun gentleDrivingTurnCannotBeLearnedAsGyroBias() = runTest {
         val f = Fixture(backgroundScope)
         f.bloc.dispatch(TrackerEvent.Start(session))

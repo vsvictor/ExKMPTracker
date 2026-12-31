@@ -243,12 +243,13 @@ When no fix arrives for more than 2 s, and the user is not walking, each
 `TrackerEvent.Tick` calls `predict()`. The process model integrates forward with the
 latest IMU acceleration and yaw rate. Limits:
 
-- a hard **15 s** bound from the last fix;
-- the estimate is withheld as soon as its accuracy exceeds
-  **`maxEstimateAccuracyMeters = 100 m`**.
+- prediction stops at **180 s** from the last fix or when accuracy exceeds
+  **`maxEstimateAccuracyMeters = 100 m`**, whichever comes first;
+- the live autonomous estimate is cleared after **15 s** without fresh motion
+  (`MISSING_MOTION_CLEAR_SECONDS`). That clear is not the prediction horizon.
 
-With the calibrated process noise, uncertainty grows slowly enough that the 15 s window
-is usually usable (from a 5 m fix: about 7 m after 3 s, about 14 m after 6 s).
+With the calibrated process noise, uncertainty grows slowly enough that a short
+gap stays usable (from a 5 m fix: about 7 m after 3 s, about 14 m after 6 s).
 
 ### 5.2 Pedestrian dead reckoning
 

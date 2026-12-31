@@ -64,6 +64,9 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
 - Predictions stop at 180 seconds since the last real fix or uncertainty > 100 m, whichever comes first.
   Missing/stale IMU falls back to constant velocity **with an `imuUnavailable`
   flag**, not invented acceleration.
+  After an accepted sample, a hole longer than 1 s and shorter than 15 s continues
+  `predict` with acceleration 0 and yaw rate 0. If no sample arrived after the fix,
+  the coast does not start.
   Quiet-motion magnitude remains usable without course calibration; unavailable
   navigation control components are null, not fabricated zero measurements.
   A GNSS gap coasts on `alongTrackSpeedMps` when that along-body speed is finite

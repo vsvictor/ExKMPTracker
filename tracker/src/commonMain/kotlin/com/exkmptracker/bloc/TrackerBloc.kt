@@ -946,10 +946,20 @@ class TrackerBloc(
     }
 
     private suspend fun predict(now: Double) {
-        val sample = motion?.takeIf { now - it.monotonicSeconds in 0.0..1.0 } ?: return
-        val acceleration = sample.longitudinalAcceleration ?: return
-        val yawRate = sample.yawRateRadians ?: return
-        val estimate = filter.predict(now, acceleration, yawRate - gyroBias,
+        val sample = motion
+        val preciseAt = lastRaw?.takeIf { it.isPreciseFix() }?.monotonicSeconds
+            ?: lastPreciseTime.takeIf { it > Double.NEGATIVE_INFINITY }
+        // A sample motion() rejected never lands in `motion`. One earlier than the last precise fix does not start a coast.
+        if (sample == null || preciseAt == null || sample.monotonicSeconds < preciseAt) return
+        val age = now - sample.monotonicSeconds
+        val gap = now - preciseAt
+        val fresh = age in 0.0..1.0
+        // Exactly 1 s still uses the sample. A longer hole keeps speed only while the gap stays under 15 s.
+        val constantSpeedHole = !fresh && age > 1.0 && gap > 2.0 && gap < MISSING_MOTION_CLEAR_SECONDS
+        if (!fresh && !constantSpeedHole) return
+        val acceleration = if (constantSpeedHole) 0.0 else sample.longitudinalAcceleration ?: 0.0
+        val yawRate = if (constantSpeedHole) 0.0 else (sample.yawRateRadians ?: 0.0) - gyroBias
+        val estimate = filter.predict(now, acceleration, yawRate,
             state.value.activity == Activity.IN_VEHICLE)
         if (estimate == null) {
             if (trustedCourse && coastStarted && !coastFrozen) {
