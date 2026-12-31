@@ -129,6 +129,8 @@ class TrackerBloc(
     private var coastFrozenRadius = 100.0
     private var coastAccuracy = 100.0
     private var lastJournalTime = Double.NaN
+    private var coastPendingSeconds = 0.0
+    private var coastPendingMeters = 0.0
     private val coastJournal = mutableListOf<CoastMark>()
     private var pressureRate = 0.0
     private var previousPressure: Pair<Double, Double>? = null
@@ -776,6 +778,8 @@ class TrackerBloc(
             mutableState.value = state.value.copy(activity = Activity.UNKNOWN)
         }
         val pinned = if (!stop.active) parkHold?.takeIf { park.pinned() } else null
+        // `estimate` is the filter fix from before a quiet return calls `filter.stationary`.
+        val published = pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate
         if (stop.active) {
             if (fix.source in setOf(LocationSource.gps, LocationSource.fused, LocationSource.network) &&
                 (!config.antiFake || !fix.isMock)) {
@@ -801,12 +805,10 @@ class TrackerBloc(
                     stationaryDriftMaxMeters = max(old.stationaryDriftMaxMeters, drift))
             }
             stop.add(estimate, now)
-            recordHold(now, fix)
-        } else {
-            val published = pinned?.copy(monotonicSeconds = estimate.monotonicSeconds) ?: estimate
-            if (!closeCoast(fix, published, now)) {
-                record(published, fix, if (pinned != null) setOf("motionUnconfirmed") else emptySet())
-            }
+        }
+        if (!closeCoast(fix, published, now)) {
+            if (stop.active) recordHold(now, fix)
+            else record(published, fix, if (pinned != null) setOf("motionUnconfirmed") else emptySet())
         }
         noteSegment(fix, estimate, anchorAtFix, now)
         if (pendingStill && !movementConfirmed) {
@@ -1414,11 +1416,14 @@ class TrackerBloc(
         if (!coastCursor.isFinite() || now <= coastCursor) return
         val course = coastCourseRadians()
         val dt = now - coastCursor
-        val moved = moveBy(coastLat, coastLon, course, speed * dt)
+        val stepMeters = speed * dt
+        val moved = moveBy(coastLat, coastLon, course, stepMeters)
         coastLat = moved.first
         coastLon = moved.second
         coastCursor = now
         coastAccuracy = estimate.accuracyMeters
+        coastPendingSeconds += dt
+        coastPendingMeters += stepMeters
         if (coastFrozen) return
         val sinceFix = segmentFix?.let { now - it.monotonicSeconds } ?: return
         if (sinceFix > config.predictionHorizonSeconds || estimate.accuracyMeters > config.maxEstimateAccuracyMeters ||
@@ -1429,8 +1434,12 @@ class TrackerBloc(
             return
         }
         if (lastJournalTime.isFinite() && now - lastJournalTime < 1.0) return
-        coastJournal.add(CoastMark(now, dt, speed, course, coastLat, coastLon, estimate.accuracyMeters))
+        val interval = coastPendingSeconds
+        val rowSpeed = if (interval > 0.0) coastPendingMeters / interval else speed
+        coastJournal.add(CoastMark(now, interval, rowSpeed, course, coastLat, coastLon, estimate.accuracyMeters))
         lastJournalTime = now
+        coastPendingSeconds = 0.0
+        coastPendingMeters = 0.0
     }
 
     private fun moveBy(lat: Double, lon: Double, courseRadians: Double, meters: Double): Pair<Double, Double> {
@@ -1484,7 +1493,7 @@ class TrackerBloc(
         }
         val tail = marks.last()
         val remainder = distanceMeters(tail.latitude, tail.longitude, fix.latitude, fix.longitude)
-        record(estimate, fix, stepMeters = remainder)
+        record(estimate, fix, force = true, stepMeters = remainder)
         return true
     }
 
@@ -1501,6 +1510,8 @@ class TrackerBloc(
         coastAccuracy = config.maxEstimateAccuracyMeters
         coastCursor = Double.NaN
         lastJournalTime = Double.NaN
+        coastPendingSeconds = 0.0
+        coastPendingMeters = 0.0
     }
 
     private fun clearCoast() {

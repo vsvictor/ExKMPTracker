@@ -74,10 +74,10 @@ class TrackerBlocTests {
                 speedAccuracyMps = 0.1, bearingAccuracyDegrees = 1.0,
             )))
         }
-        fun sample(time: Double, yaw: Double, along: Double? = null) {
+        fun sample(time: Double, yaw: Double, along: Double? = null, magnitude: Double = 0.3) {
             clock.now = time
             bloc.dispatch(TrackerEvent.Motion(MotionSample(
-                time, 0.0, yaw, 0.3, alongTrackSpeedMps = along,
+                time, 0.0, yaw, magnitude, alongTrackSpeedMps = along,
             )))
         }
     }
@@ -1338,6 +1338,51 @@ class TrackerBlocTests {
         val closing = points.last()
         assertTrue((closing.trackIncrementMeters ?: 0.0) > 100.0)
         assertTrue("suspectedInterference" in closing.flags)
+    }
+
+    @Test fun quietReturnClosesTheCoastOnce() = runTest {
+        val f = Fixture(backgroundScope)
+        f.bloc.dispatch(TrackerEvent.Start(session))
+        runCurrent()
+        f.gps(1.0, 50.0, 30.0, 0.4)
+        runCurrent()
+        f.sample(2.0, 0.0)
+        runCurrent()
+        f.sample(25.0, 0.0)
+        runCurrent()
+        f.gps(26.0, northOf(50.0, 10.0), 30.0, 0.4)
+        runCurrent()
+        assertEquals(2, f.bloc.state.value.acceptedFixes)
+        val origin = assertNotNull(f.bloc.state.value.estimate)
+        assertNotEquals(LocationSource.stationary, origin.source)
+        // One tick at 30.4 s is inside the 1 s journal gate. Its metres stay in the next row.
+        val times = doubleArrayOf(29.0, 30.0, 30.4, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0, 38.0)
+        for (time in times) {
+            f.sample(time, 0.0, magnitude = 0.1)
+            f.bloc.dispatch(TrackerEvent.Tick)
+            runCurrent()
+        }
+        assertTrue(f.points().none { it.source == LocationSource.deadReckoning })
+        val endLat = northOf(origin.latitude, 4.8)
+        f.gps(38.05, endLat, origin.longitude, 0.4)
+        runCurrent()
+        val points = f.points()
+        val journal = points.filter { it.source == LocationSource.deadReckoning }
+        val summed = journal.sumOf { it.trackIncrementMeters ?: 0.0 }
+        assertTrue(summed in 4.75..4.85)
+        assertTrue(journal.none { "routeBreak" in it.flags })
+        val closing = points.last()
+        assertEquals(LocationSource.gps, closing.source)
+        assertTrue((closing.trackIncrementMeters ?: 99.0) < 1.0)
+        assertFalse("routeBreak" in closing.flags)
+        assertTrue(points.filter { it.source != LocationSource.deadReckoning }
+            .none { (it.trackIncrementMeters ?: 0.0) >= 4.0 })
+        val journalCount = journal.size
+        f.gps(39.05, northOf(endLat, 1.0), origin.longitude, 0.4)
+        runCurrent()
+        val again = f.points().filter { it.source == LocationSource.deadReckoning }
+        assertEquals(journalCount, again.size)
+        assertEquals(summed, again.sumOf { it.trackIncrementMeters ?: 0.0 }, 1e-9)
     }
 
     private suspend fun TestScope.trustSegment(): Triple<Fixture, TrackEstimate, Double> {
