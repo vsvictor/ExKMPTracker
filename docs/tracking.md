@@ -419,7 +419,10 @@ and a gap longer than 180 s do not by themselves drop the increment. A long gap
 can cut a corner; the speed cap is the bound. The chord can be wrong by about
 the raw fix radius. A rejected precise fix is written on the normal throttle
 with `positionUnconfirmed`: speed stays inside 0..220 km/h, mileage does not
-grow, and the reason is logged once per change without coordinates. If the
+grow, and the reason is logged once per change without coordinates. While
+`suspectedInterference` is held, that rejected precise fix is the reason for
+`positionUnconfirmed`: speed is 0, `routeBreak` is set when a confirmed point
+already exists, and mileage does not grow. If the
 throttle records nothing, one fallback mark remains after 180 s. Unknown
 increments are omitted, not represented as a zero-distance journey.
 A GNSS gap measures mileage from along-body speed when that speed is finite and

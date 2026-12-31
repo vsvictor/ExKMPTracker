@@ -65,6 +65,9 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
     private val controls = mutableListOf<Control>()
     var rejection: String? = null
         private set
+    private var interferenceQuietFixes = 0
+    var interferenceHoldReleased: Boolean = false
+        private set
 
     /** Retain actual IMU history instead of applying the latest sample to a whole GNSS gap. */
     fun observeMotion(time: Double, acceleration: Double?, yawRate: Double?) {
@@ -75,26 +78,39 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
         while (controls.size > 2_000 || controls.size > 1 && controls[1].time < oldest) controls.removeAt(0)
     }
 
+    /** A new AGC/C/N0 trip starts the three quiet fixes again and drops a rejected cluster. */
+    fun restartInterferenceHold() {
+        interferenceQuietFixes = 0
+        interferenceHoldReleased = false
+        clearRejectedCluster()
+    }
+
     fun fix(fix: LocationFix, acceleration: Double = 0.0, yawRate: Double = 0.0,
-            constrainLateral: Boolean = false, strongCn0DbHz: Double? = null): TrackEstimate? {
+            constrainLateral: Boolean = false, strongCn0DbHz: Double? = null,
+            interferenceHeld: Boolean = false): TrackEstimate? {
+        if (!interferenceHeld) interferenceQuietFixes = 0
+        interferenceHoldReleased = false
         rejection = validate(fix)
-        if (rejection != null) return null
+        if (rejection != null) {
+            interferenceQuietFixes = 0
+            return null
+        }
         if (config.antiFake) {
-            if (fix.isMock) return reject("Mock location")
-            if (fix.speedMps > MAX_SPEED) return reject("Speed exceeds 220 km/h")
-            if (implausibleJump(fix)) return reject("Implausible position jump")
+            if (fix.isMock) return holdReject("Mock location")
+            if (fix.speedMps > MAX_SPEED) return holdReject("Speed exceeds 220 km/h")
+            if (implausibleJump(fix)) return holdReject("Implausible position jump")
         }
         if (exceedsAccuracyGate(fix)) {
             // A coarse teleport must not become the reference the next fix is measured from.
             if (!displacesTooFast(fix)) rememberJumpAnchor(fix, unpublished = true)
-            return reject("Accuracy exceeds source threshold")
+            return holdReject("Accuracy exceeds source threshold")
         }
         val previous = lastFix
-        if (previous != null && fix.monotonicSeconds <= time) return reject("Non-monotonic fix")
+        if (previous != null && fix.monotonicSeconds <= time) return holdReject("Non-monotonic fix")
         // A network fix keeps the accepted mean. It still anchors the next jump check.
         if (previous != null && fix.source == LocationSource.network) {
             rememberJumpAnchor(fix, unpublished = false)
-            return reject("Network fix does not move an existing filter")
+            return holdReject("Network fix does not move an existing filter")
         }
         val variance = positionVariance(fix, strongCn0DbHz)
         val gap = if (previous == null) Double.POSITIVE_INFINITY else fix.monotonicSeconds - previous.monotonicSeconds
@@ -102,13 +118,18 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
             // A 50–65 m Core Location sample is still labelled gps on iOS. It must not
             // wipe a recent precise lock just because the previous fix aged out.
             if (previous != null && !fix.isPreciseFix() && previous.isPreciseFix() && gap <= COARSE_REINIT_SECONDS) {
-                return reject("Coarse fix cannot replace a recent precise position")
+                return holdReject("Coarse fix cannot replace a recent precise position")
             }
             // A finite C/N0 at or below 20 is a reflected cluster, not a new lock.
             // A coarse fix and a network fix do not take this prohibition.
             if (previous != null && fix.isPreciseFix() && cn0ForbidsReinit(strongCn0DbHz)) {
-                return reject("Weak C/N0 forbids reinitialization")
+                return holdReject("Weak C/N0 forbids reinitialization")
             }
+            if (previous != null && interferenceHeld && fix.isPreciseFix()) {
+                interferenceQuietFixes = 0
+                return reject("Interference hold")
+            }
+            if (interferenceHeld) interferenceQuietFixes = 0
             resetTo(fix, variance)
         } else {
             val savedX = x.copyOf()
@@ -133,6 +154,11 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
                 time = savedTime
                 originLatitude = savedOriginLatitude
                 originLongitude = savedOriginLongitude
+                if (interferenceHeld && fix.isPreciseFix()) {
+                    interferenceQuietFixes = 0
+                    return reject("Position innovation exceeds chi-square gate")
+                }
+                if (interferenceHeld) interferenceQuietFixes = 0
                 // One spike stays rejected. Three precise fixes that agree reinitialize
                 // only when the path fits the reported motion or C/N0 is at least 32.
                 if (fix.isPreciseFix() && noteRejectedCluster(fix) &&
@@ -146,6 +172,20 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
                 return reject("Position innovation exceeds chi-square gate")
             }
             clearRejectedCluster()
+            if (interferenceHeld && fix.isPreciseFix()) {
+                interferenceQuietFixes += 1
+                if (interferenceQuietFixes < 3) {
+                    x = savedX
+                    p = savedP
+                    time = savedTime
+                    originLatitude = savedOriginLatitude
+                    originLongitude = savedOriginLongitude
+                    return reject("Interference hold")
+                }
+                interferenceHoldReleased = true
+            } else if (interferenceHeld) {
+                interferenceQuietFixes = 0
+            }
             update(0, east, variance)
             update(1, north, variance)
             if (fix.source != LocationSource.network && fix.hasReliableSpeed()) {
@@ -499,6 +539,12 @@ class TrackingFilter(private val config: TrackerConfig = TrackerConfig()) {
             ?.let { max((it * RADIANS).pow(2), 0.0003) } ?: 0.1
 
     private fun reject(reason: String): TrackEstimate? { rejection = reason; return null }
+
+    private fun holdReject(reason: String): TrackEstimate? {
+        interferenceQuietFixes = 0
+        interferenceHoldReleased = false
+        return reject(reason)
+    }
 
     private fun multiply(a: Array<DoubleArray>, b: Array<DoubleArray>) =
         Array(4) { i -> DoubleArray(4) { j -> (0..3).sumOf { k -> a[i][k] * b[k][j] } } }

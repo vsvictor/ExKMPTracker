@@ -8,7 +8,9 @@ internal data class TimeReference(val serverTimeMs: Long, val atMonotonic: Doubl
 internal class TimeGuard {
     var reference: TimeReference? = null
     var gnss: GnssEvidence? = null
-    private var interference = false
+    var interference: Boolean = false
+        private set
+    private var tripPending = false
 
     fun evidence(value: GnssEvidence): Boolean {
         if (!value.monotonicSeconds.isFinite() || !value.uncertaintyMs.isFinite() ||
@@ -22,9 +24,23 @@ internal class TimeGuard {
         val previousAgc = previous?.meanAgcDb
         val previousCn0 = previous?.meanCn0DbHz
         if (agc != null && cn0 != null && previousAgc != null && previousCn0 != null &&
-            agc - previousAgc < -6.0 && abs(cn0 - previousCn0) > 10.0) interference = true
+            agc - previousAgc < -6.0 && abs(cn0 - previousCn0) > 10.0) {
+            interference = true
+            tripPending = true
+        }
         gnss = value
         return true
+    }
+
+    /** True once, when the latest stored sample tripped AGC/C/N0 and nobody has taken that mark. */
+    fun consumeTrip(): Boolean {
+        val tripped = tripPending
+        tripPending = false
+        return tripped
+    }
+
+    fun clearInterference() {
+        interference = false
     }
 
     fun needsReference(now: Double): Boolean = reference?.let { now - it.atMonotonic >= 60 } ?: true

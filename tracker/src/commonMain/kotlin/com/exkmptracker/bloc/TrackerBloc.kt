@@ -570,7 +570,10 @@ class TrackerBloc(
                     is TrackerEvent.Motion -> if (state.value.sections.stage1) motion(event.sample)
                     is TrackerEvent.ActivityChanged -> if (state.value.sections.stage1) activity(event.activity)
                     is TrackerEvent.Steps -> if (state.value.sections.stage1) steps(event)
-                    is TrackerEvent.Gnss -> if (state.value.sections.stage1 && !guard.evidence(event.evidence)) fail("Invalid GNSS evidence", null)
+                    is TrackerEvent.Gnss -> if (state.value.sections.stage1) {
+                        if (!guard.evidence(event.evidence)) fail("Invalid GNSS evidence", null)
+                        else if (guard.consumeTrip()) filter.restartInterferenceHold()
+                    }
                 }
             }
         }
@@ -682,8 +685,9 @@ class TrackerBloc(
         val previousPrediction = state.value.autonomousEstimate?.takeIf { it.source == LocationSource.deadReckoning }
         val controls = controls(now)
         val estimate = filter.fix(fix, controls.first, controls.second, state.value.activity == Activity.IN_VEHICLE,
-            guard.strongCn0(fix.monotonicSeconds))
+            guard.strongCn0(fix.monotonicSeconds), guard.interference)
             ?: return reject(filter.rejection ?: "Rejected fix", fix)
+        if (filter.interferenceHoldReleased) guard.clearInterference()
         lastRaw = fix
         if (previousPrediction != null && fix.source in setOf(LocationSource.gps, LocationSource.fused)) {
             val stats = state.value.statistics
@@ -1317,10 +1321,12 @@ class TrackerBloc(
 
     /**
      * A rejected precise fix still marks where the receiver was. The throttle keeps the cadence,
-     * the speed stays inside the server range, and the point does not move the mileage anchor.
+     * and the point does not move the mileage anchor. Without an interference hold the speed
+     * stays inside 0..220 km/h. While the hold is up the speed is 0.
      */
     private suspend fun recordRejected(fix: LocationFix) {
-        val legalSpeed = fix.speedMps.takeIf { it.isFinite() && it in 0.0..MAX_TRACK_SPEED_MPS } ?: 0.0
+        val legalSpeed = if (guard.interference) 0.0
+            else fix.speedMps.takeIf { it.isFinite() && it in 0.0..MAX_TRACK_SPEED_MPS } ?: 0.0
         val stationary = legalSpeed < 0.5
         record(
             TrackEstimate(

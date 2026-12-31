@@ -523,6 +523,85 @@ class TrackingFilterTests {
         assertTrue(accepted >= 280, "Normal Gaussian-noise fixes should not be over-rejected")
         assertTrue(filteredSquared < rawSquared * 0.8, "Smoothing must measurably reduce seeded position noise")
     }
+
+    @Test fun agcDropRaisesInterference() {
+        val guard = TimeGuard()
+        assertTrue(guard.evidence(GnssEvidence(1.0, 1_000.0)))
+        assertFalse(guard.interference)
+        assertTrue(guard.evidence(GnssEvidence(2.0, 2_000.0, meanAgcDb = 40.0)))
+        assertFalse(guard.interference)
+        assertTrue(guard.evidence(GnssEvidence(3.0, 3_000.0, meanCn0DbHz = 35.0)))
+        assertFalse(guard.interference)
+        assertTrue(guard.evidence(GnssEvidence(4.0, 4_000.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        assertTrue(guard.evidence(GnssEvidence(5.0, 5_000.0, meanAgcDb = 34.0, meanCn0DbHz = 25.0)))
+        assertFalse(guard.interference)
+        assertTrue(guard.evidence(GnssEvidence(6.0, 6_000.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        assertTrue(guard.evidence(GnssEvidence(7.0, 7_000.0, meanAgcDb = 30.0, meanCn0DbHz = 20.0)))
+        assertTrue(guard.interference)
+        assertContains(guard.flags(7.0, 7_000, false), "suspectedInterference")
+    }
+
+    @Test fun threeAgreeingFixesClearInterferenceOnTheThird() {
+        val filter = TrackingFilter()
+        val guard = TimeGuard()
+        assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0)))
+        assertTrue(guard.evidence(GnssEvidence(1.1, 1_100.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        assertTrue(guard.evidence(GnssEvidence(1.2, 1_200.0, meanAgcDb = 30.0, meanCn0DbHz = 20.0)))
+        assertTrue(guard.interference)
+        filter.restartInterferenceHold()
+        assertNull(filter.fix(fix(time = 2.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertEquals("Interference hold", filter.rejection)
+        assertNull(filter.fix(fix(time = 3.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertEquals(50.0, assertNotNull(filter.stationary()).latitude, 1e-4)
+        val third = assertNotNull(filter.fix(
+            fix(time = 4.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true,
+        ))
+        assertEquals(50.0, third.latitude, 1e-4)
+        assertTrue(filter.interferenceHoldReleased)
+        guard.clearInterference()
+        assertFalse(guard.interference)
+    }
+
+    @Test fun heldClusterDoesNotResetAtEightyMeters() {
+        val filter = TrackingFilter()
+        val guard = TimeGuard()
+        filter.fix(fix())
+        assertTrue(guard.evidence(GnssEvidence(1.1, 1_100.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        assertTrue(guard.evidence(GnssEvidence(1.2, 1_200.0, meanAgcDb = 30.0, meanCn0DbHz = 20.0)))
+        assertTrue(guard.interference)
+        filter.restartInterferenceHold()
+        val lat = latitudeNorth(80.0)
+        assertNull(filter.fix(fix(time = 2.0, lat = lat), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertNull(filter.fix(fix(time = 3.0, lat = lat), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertNull(filter.fix(fix(time = 4.0, lat = lat), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertEquals(50.0, assertNotNull(filter.stationary()).latitude, 1e-4)
+        assertTrue(guard.interference)
+        assertFalse(filter.interferenceHoldReleased)
+    }
+
+    @Test fun kinematicClusterWorksAfterTheHoldClears() {
+        val filter = TrackingFilter()
+        val guard = TimeGuard()
+        assertNotNull(filter.fix(fix(time = 1.0, accuracy = 5.0)))
+        assertTrue(guard.evidence(GnssEvidence(1.1, 1_100.0, meanAgcDb = 40.0, meanCn0DbHz = 35.0)))
+        assertTrue(guard.evidence(GnssEvidence(1.2, 1_200.0, meanAgcDb = 30.0, meanCn0DbHz = 20.0)))
+        filter.restartInterferenceHold()
+        assertNull(filter.fix(fix(time = 2.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true))
+        assertNull(filter.fix(fix(time = 3.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true))
+        val cleared = assertNotNull(filter.fix(
+            fix(time = 4.0, accuracy = 5.0), strongCn0DbHz = 32.0, interferenceHeld = true,
+        ))
+        assertEquals(50.0, cleared.latitude, 1e-4)
+        assertTrue(filter.interferenceHoldReleased)
+        guard.clearInterference()
+        val lat = latitudeNorth(50.0)
+        val moved = distanceMeters(50.0, 30.0, lat, 30.0)
+        assertTrue(moved <= 12.0 * 3.0 * 1.25 + 5.0 + 5.0, "moved was $moved")
+        assertNull(filter.fix(fix(time = 5.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        assertNull(filter.fix(fix(time = 6.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        val recovered = assertNotNull(filter.fix(fix(time = 7.0, lat = lat, speed = 12.0, accuracy = 5.0)))
+        assertEquals(lat, recovered.latitude, 1e-9)
+    }
 }
 
 class TrackThrottleTests {

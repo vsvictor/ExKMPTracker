@@ -91,6 +91,13 @@ The four-state EKF uses east/north metres, speed and clockwise heading:
   AGC/CN0 and clock checks are heuristics, not proof of authenticity.
   Radio jumps set `SUSPECTED_INTERFERENCE` and `SUSPECTED_SPOOFING`; the earlier
   camel-case flag aliases remain present for compatibility.
+  While that hold is up, a precise fix does not move the filter mean and the
+  cluster branch does not call `resetTo`. The flag clears on the third consecutive
+  precise fix that passes the jump check, the speed check, and chi-square 13.8155
+  and is not itself a new AGC/C/N0 trip. The first two do not move the mean. The
+  third may update the mean through the existing gate. A new AGC/C/N0 trip raises
+  the flag and zeros the counter. Time does not clear the flag. Missing AGC and
+  C/N0 do not raise it.
 
 The local tangent-plane conversion uses the specification's spherical Earth
 (`R = 6371000 m`), not survey-grade geodesy. The origin recenters after a 2 km

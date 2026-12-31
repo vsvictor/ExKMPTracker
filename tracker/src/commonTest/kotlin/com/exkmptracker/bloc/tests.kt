@@ -1336,8 +1336,11 @@ class TrackerBlocTests {
         assertEquals(before + 1, points.size)
         assertTrue(points.none { it.source == LocationSource.deadReckoning })
         val closing = points.last()
-        assertTrue((closing.trackIncrementMeters ?: 0.0) > 100.0)
-        assertTrue("suspectedInterference" in closing.flags)
+        assertEquals(0.0, closing.speedMps)
+        assertContains(closing.flags, "suspectedInterference")
+        assertContains(closing.flags, "positionUnconfirmed")
+        assertContains(closing.flags, "routeBreak")
+        assertNull(closing.trackIncrementMeters)
     }
 
     @Test fun quietReturnClosesTheCoastOnce() = runTest {
