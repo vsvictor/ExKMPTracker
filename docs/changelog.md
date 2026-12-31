@@ -2,6 +2,10 @@
 
 [Українською](changelog.uk.md) | **English**
 
+## 1.1.27
+
+- Legitimate chord is computed from the anchor; rejected fixes are recorded; quiet stream is refreshed.
+
 ## 1.1.26
 
 - Slow GNSS fixes are recorded more densely; slow turns are recorded from 8 m.
